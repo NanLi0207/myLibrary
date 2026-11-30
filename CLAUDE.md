@@ -102,6 +102,15 @@ library's folders).
   of it.
 - Multi-step operations that must not be cut off by Quit run inside `safe_io.critical()`.
 - Long jobs check `library_jobs._stopping` at safe points.
+- B46 Phase 0 (approved for commit and CI by Codex Round 3; CI pending): `scripts/fsguard.py` and
+  `scripts/safe_move.py` are the shared filesystem-safety foundation (contract v10, frozen in
+  `.cache/m7.1-evidence/approved/`); no production caller uses them yet. Once Phase 1 migrates
+  the callers, archive moves, installs, rollbacks and operation records go through them; never
+  add a pathname rename, copy-and-delete or overwrite fallback.
+  Standalone placements own `LIVE_GAP` (scoped ones also their `DocTxnLock`) from before
+  INTENT through retirement accounting (owner decision, 2026-11-30; Codex Round 3);
+  a `GapSession` comes only from `live_gap()`, and a source only from the session's own
+  `open_source()`.
 
 **The user's standing rules for development (2026-11-06):**
 - Never modify, delete, migrate or overwrite files in the user's real library (outside the

@@ -377,3 +377,410 @@ def windows_file_in_use(path: str) -> bool:
     if error == ERROR_SHARING_VIOLATION:
         return True
     raise OSError(0, f"couldn't check whether the file is in use (Windows error {error})", path)
+
+
+# --- B46: handle-bound Windows file operations (the shared filesystem-safety contract) ---------
+#
+# The native calls under scripts/fsguard.py: open a handle with exact access, sharing and flags;
+# ask it for its identity, attributes, size and final path; rename, mark for deletion, read,
+# write, flush and byte-lock through it; and bind a folder to a verified local NTFS volume (P1,
+# S4 plan section 3.3). Every failure raises NativeError with the Windows error code: nothing
+# here guesses, retries or falls back to a pathname. WIN is the seam: tests replace or wrap its
+# methods to inject exact answers and error codes.
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+DELETE = 0x00010000
+SYNCHRONIZE = 0x00100000
+FILE_LIST_DIRECTORY = 0x0001
+FILE_READ_ATTRIBUTES = 0x0080
+FILE_WRITE_ATTRIBUTES = 0x0100
+SHARE_READ, SHARE_WRITE, SHARE_DELETE = 0x1, 0x2, 0x4
+CREATE_NEW, OPEN_EXISTING, OPEN_ALWAYS = 1, 3, 4
+FLAG_OPEN_REPARSE_POINT = 0x00200000
+FLAG_BACKUP_SEMANTICS = 0x02000000
+FLAG_DELETE_ON_CLOSE = 0x04000000
+ATTRIBUTE_HIDDEN = 0x2
+ATTRIBUTE_DIRECTORY = 0x10
+ATTRIBUTE_REPARSE_POINT = 0x400
+VOLUME_NAME_DOS, VOLUME_NAME_GUID = 0x0, 0x1
+DRIVE_FIXED = 3
+
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
+ERROR_ACCESS_DENIED = 5
+ERROR_NOT_SAME_DEVICE = 17
+ERROR_LOCK_VIOLATION = 33
+ERROR_FILE_EXISTS = 80
+ERROR_INVALID_PARAMETER = 87
+ERROR_DIR_NOT_EMPTY = 145
+ERROR_ALREADY_EXISTS = 183
+NOT_FOUND_ERRORS = frozenset({ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND})
+
+_FILE_STANDARD_INFO = 1
+_FILE_RENAME_INFO = 3
+_FILE_DISPOSITION_INFO = 4
+_FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_REMOTE_PROTOCOL_INFO = 13
+_FILE_ID_INFO = 18
+_FILE_RENAME_INFO_EX = 22
+RENAME_FLAG_REPLACE_IF_EXISTS = 0x1
+RENAME_FLAG_POSIX_SEMANTICS = 0x2
+_LOCKFILE_FAIL_IMMEDIATELY = 0x1
+_LOCKFILE_EXCLUSIVE_LOCK = 0x2
+
+_GUID_PATH = re.compile(r"^\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\")
+
+
+class NativeError(OSError):
+    """A Windows call failed; `code` (and `winerror`) is its error code (0 off Windows)."""
+
+    def __init__(self, call: str, code: int, path: str = ""):
+        self.call, self.code = call, code
+        super().__init__(0, f"{call} failed (Windows error {code})", path or None)
+        self.winerror = code
+
+
+class _WinApi:
+    """The real calls (ctypes, kernel32). One instance, WIN; tests patch its methods."""
+
+    def __init__(self):
+        self._k = None
+
+    def _kernel(self):
+        if self._k is not None:
+            return self._k
+        if sys.platform != "win32":
+            raise NativeError("kernel32", 0)
+        import ctypes
+        from ctypes import wintypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        H, D, B, P = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPVOID
+        PD = ctypes.POINTER(D)
+        k.CreateFileW.restype = H
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, D, D, P, D, D, H]
+        k.CloseHandle.restype = B
+        k.CloseHandle.argtypes = [H]
+        k.GetFileInformationByHandleEx.restype = B
+        k.GetFileInformationByHandleEx.argtypes = [H, ctypes.c_int, P, D]
+        k.SetFileInformationByHandle.restype = B
+        k.SetFileInformationByHandle.argtypes = [H, ctypes.c_int, P, D]
+        k.GetFinalPathNameByHandleW.restype = D
+        k.GetFinalPathNameByHandleW.argtypes = [H, wintypes.LPWSTR, D, D]
+        k.GetVolumeInformationW.restype = B
+        k.GetVolumeInformationW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPWSTR, D, PD, PD, PD, wintypes.LPWSTR, D,
+        ]  # fmt: skip
+        k.GetVolumeInformationByHandleW.restype = B
+        k.GetVolumeInformationByHandleW.argtypes = [
+            H, wintypes.LPWSTR, D, PD, PD, PD, wintypes.LPWSTR, D,
+        ]  # fmt: skip
+        k.GetDriveTypeW.restype = ctypes.c_uint
+        k.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+        k.ReadFile.restype = B
+        k.ReadFile.argtypes = [H, P, D, PD, P]
+        k.WriteFile.restype = B
+        k.WriteFile.argtypes = [H, P, D, PD, P]
+        k.FlushFileBuffers.restype = B
+        k.FlushFileBuffers.argtypes = [H]
+        k.SetFilePointerEx.restype = B
+        k.SetFilePointerEx.argtypes = [H, ctypes.c_longlong, P, D]
+        k.LockFileEx.restype = B
+        k.LockFileEx.argtypes = [H, D, D, D, D, P]
+        k.UnlockFileEx.restype = B
+        k.UnlockFileEx.argtypes = [H, D, D, D, P]
+        self._k = k
+        return k
+
+    @staticmethod
+    def _error() -> int:
+        import ctypes
+
+        return ctypes.get_last_error()
+
+    # handles
+    def create_file(self, path: str, access: int, share: int, disposition: int, flags: int):
+        import ctypes
+
+        k = self._kernel()
+        handle = k.CreateFileW(path, access, share, None, disposition, flags, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            raise NativeError("CreateFileW", self._error(), path)
+        return handle
+
+    def close_handle(self, handle) -> None:
+        if not self._kernel().CloseHandle(handle):
+            raise NativeError("CloseHandle", self._error())
+
+    # queries
+    def _info(self, handle, cls: int, size: int) -> bytes:
+        import ctypes
+
+        buf = ctypes.create_string_buffer(size)
+        if not self._kernel().GetFileInformationByHandleEx(handle, cls, buf, size):
+            raise NativeError(f"GetFileInformationByHandleEx({cls})", self._error())
+        return buf.raw
+
+    def file_id_info(self, handle) -> tuple[int, bytes]:
+        raw = self._info(handle, _FILE_ID_INFO, 24)
+        return int.from_bytes(raw[0:8], "little"), raw[8:24]
+
+    def attribute_tag_info(self, handle) -> tuple[int, int]:
+        raw = self._info(handle, _FILE_ATTRIBUTE_TAG_INFO, 8)
+        return int.from_bytes(raw[0:4], "little"), int.from_bytes(raw[4:8], "little")
+
+    def standard_info(self, handle) -> tuple[int, int, bool, bool]:
+        """(end of file, links, delete pending, directory)."""
+        raw = self._info(handle, _FILE_STANDARD_INFO, 24)
+        return (int.from_bytes(raw[8:16], "little"), int.from_bytes(raw[16:20], "little"),
+                bool(raw[20]), bool(raw[21]))  # fmt: skip
+
+    def remote_protocol_info(self, handle) -> None:
+        self._info(handle, _FILE_REMOTE_PROTOCOL_INFO, 116)
+
+    def final_path(self, handle, flags: int) -> str:
+        import ctypes
+
+        k = self._kernel()
+        size = 1024
+        while True:
+            buf = ctypes.create_unicode_buffer(size)
+            n = k.GetFinalPathNameByHandleW(handle, buf, size, flags)
+            if n == 0:
+                raise NativeError("GetFinalPathNameByHandleW", self._error())
+            if n < size:
+                return buf.value
+            size = n + 1
+
+    def volume_info(self, root: str) -> tuple[str, int]:
+        import ctypes
+        from ctypes import wintypes
+
+        serial, maxlen, fsflags = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        name = ctypes.create_unicode_buffer(64)
+        ok = self._kernel().GetVolumeInformationW(
+            root, None, 0, ctypes.byref(serial), ctypes.byref(maxlen), ctypes.byref(fsflags),
+            name, 64,
+        )  # fmt: skip
+        if not ok:
+            raise NativeError("GetVolumeInformationW", self._error(), root)
+        return name.value, serial.value
+
+    def volume_info_by_handle(self, handle) -> tuple[str, int]:
+        import ctypes
+        from ctypes import wintypes
+
+        serial, maxlen, fsflags = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        name = ctypes.create_unicode_buffer(64)
+        ok = self._kernel().GetVolumeInformationByHandleW(
+            handle, None, 0, ctypes.byref(serial), ctypes.byref(maxlen),
+            ctypes.byref(fsflags), name, 64,
+        )  # fmt: skip
+        if not ok:
+            raise NativeError("GetVolumeInformationByHandleW", self._error())
+        return name.value, serial.value
+
+    def drive_type(self, root: str) -> int:
+        return int(self._kernel().GetDriveTypeW(root))
+
+    # changes through a handle
+    def _set(self, handle, cls: int, data: bytes, call: str) -> None:
+        import ctypes
+
+        buf = ctypes.create_string_buffer(data, len(data))
+        if not self._kernel().SetFileInformationByHandle(handle, cls, buf, len(data)):
+            raise NativeError(call, self._error())
+
+    @staticmethod
+    def _rename_buffer(flags: int, target: str) -> bytes:
+        import struct
+
+        name = target.encode("utf-16-le")
+        # FILE_RENAME_INFO (x64): DWORD union at 0, HANDLE RootDirectory at 8 (NULL),
+        # DWORD FileNameLength at 16, WCHAR FileName[] at 20; one extra NUL
+        return struct.pack("<IIQI", flags, 0, 0, len(name)) + name + b"\0\0"
+
+    def set_rename(self, handle, target: str) -> None:
+        """FileRenameInfo, ReplaceIfExists FALSE, RootDirectory NULL (P6)."""
+        self._set(handle, _FILE_RENAME_INFO, self._rename_buffer(0, target), "FileRenameInfo")
+
+    def set_rename_ex(self, handle, target: str, flags: int) -> None:
+        """FileRenameInfoEx with the given flags (P11's publication)."""
+        self._set(handle, _FILE_RENAME_INFO_EX, self._rename_buffer(flags, target),
+                  "FileRenameInfoEx")  # fmt: skip
+
+    def set_disposition(self, handle, delete: bool) -> None:
+        self._set(handle, _FILE_DISPOSITION_INFO, bytes([1 if delete else 0]),
+                  "FileDispositionInfo")  # fmt: skip
+
+    # contents
+    def seek_start(self, handle) -> None:
+        if not self._kernel().SetFilePointerEx(handle, 0, None, 0):
+            raise NativeError("SetFilePointerEx", self._error())
+
+    def read_all(self, handle) -> bytes:
+        import ctypes
+        from ctypes import wintypes
+
+        self.seek_start(handle)
+        k, chunks, got = self._kernel(), [], wintypes.DWORD()
+        buf = ctypes.create_string_buffer(1 << 20)
+        while True:
+            if not k.ReadFile(handle, buf, len(buf), ctypes.byref(got), None):
+                raise NativeError("ReadFile", self._error())
+            if got.value == 0:
+                return b"".join(chunks)
+            chunks.append(buf.raw[: got.value])
+
+    def write_all(self, handle, data: bytes) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        k, done, view = self._kernel(), wintypes.DWORD(), memoryview(data)
+        while view:
+            buf = ctypes.create_string_buffer(bytes(view), len(view))
+            if not k.WriteFile(handle, buf, len(view), ctypes.byref(done), None):
+                raise NativeError("WriteFile", self._error())
+            if done.value == 0:
+                raise NativeError("WriteFile", 0)
+            view = view[done.value :]
+
+    def flush(self, handle) -> None:
+        if not self._kernel().FlushFileBuffers(handle):
+            raise NativeError("FlushFileBuffers", self._error())
+
+    # byte-range locks (one byte at offset 0)
+    def try_lock(self, handle) -> bool:
+        """True if the exclusive lock was granted; False if someone holds it (33)."""
+        import ctypes
+
+        ov = ctypes.create_string_buffer(32)  # OVERLAPPED, all zero: offset 0, no event
+        flags = _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY
+        if self._kernel().LockFileEx(handle, flags, 0, 1, 0, ov):
+            return True
+        code = self._error()
+        if code == ERROR_LOCK_VIOLATION:
+            return False
+        raise NativeError("LockFileEx", code)
+
+    def unlock(self, handle) -> None:
+        import ctypes
+
+        ov = ctypes.create_string_buffer(32)
+        if not self._kernel().UnlockFileEx(handle, 0, 1, 0, ov):
+            raise NativeError("UnlockFileEx", self._error())
+
+
+WIN = _WinApi()
+
+
+class VolumeRefused(OSError):
+    """P1 refused the volume: `reason` is "unsupported-volume" or "identity-unverifiable" (or
+    "unsafe-archive" for a reparse point at the root)."""
+
+    def __init__(self, reason: str, detail: str):
+        self.reason, self.detail = reason, detail
+        super().__init__(f"{reason}: {detail}")
+
+
+@dataclass(frozen=True)
+class BoundVolume:
+    vol64: int
+    guid_root: str
+    root_fid: bytes
+    root_dos_path: str
+    filesystem: str
+
+
+def long_path(path) -> str:
+    r"""The \\?\ form of an absolute Windows path (no length limit, no normalisation by the
+    OS), as every handle-bound call uses."""
+    text = os.fspath(path)
+    if text.startswith("\\\\?\\"):
+        return text
+    full = os.path.normpath(os.path.abspath(text))
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
+def _refuse(reason: str, detail: str):
+    raise VolumeRefused(reason, detail)
+
+
+def bind_local_ntfs(root, api=None, platform: str | None = None) -> BoundVolume:
+    """P1: bind `root` (a folder) to a verified local NTFS volume, through its own open handle
+    only (S4 plan 3.3, steps 1-10). Raises VolumeRefused; never falls back."""
+    platform = platform or sys.platform
+    if platform != "win32":
+        _refuse("unsupported-volume", "not Windows")  # 10
+    api = api or WIN
+    flags = FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS
+    try:
+        h = api.create_file(long_path(root), FILE_READ_ATTRIBUTES, 7, OPEN_EXISTING, flags)
+    except NativeError as e:
+        _refuse("identity-unverifiable", f"the folder couldn't be opened ({e})")
+    try:
+        try:
+            attrs, _tag = api.attribute_tag_info(h)  # 1
+        except NativeError as e:
+            _refuse("identity-unverifiable", str(e))
+        if attrs & ATTRIBUTE_REPARSE_POINT:
+            _refuse("unsafe-archive", "the folder is a link or junction")
+        if not attrs & ATTRIBUTE_DIRECTORY:
+            _refuse("identity-unverifiable", "not a folder")
+        try:
+            vol_a, fid_a = api.file_id_info(h)  # 2
+            guid = api.final_path(h, VOLUME_NAME_GUID)  # 3
+        except NativeError as e:
+            _refuse("identity-unverifiable", f"this drive couldn't be confirmed as local ({e})")
+        if not vol_a or not any(fid_a):
+            _refuse("identity-unverifiable", "zero volume or file id")
+        m = _GUID_PATH.match(guid)
+        if not m:
+            _refuse("identity-unverifiable", "no volume GUID path")
+        guid_root = m.group(0)
+        try:
+            fs_b, serial_b = api.volume_info(guid_root)  # 4
+        except NativeError as e:
+            _refuse("identity-unverifiable", str(e))
+        if fs_b != "NTFS":
+            _refuse("unsupported-volume", f"file system {fs_b or '?'}")
+        dtype = api.drive_type(guid_root)  # 5
+        if dtype != DRIVE_FIXED:
+            _refuse("unsupported-volume", f"drive type {dtype}")
+        try:  # 6
+            hv = api.create_file(guid_root, FILE_READ_ATTRIBUTES, 7, OPEN_EXISTING, flags)
+            try:
+                vol_b, _ = api.file_id_info(hv)
+            finally:
+                api.close_handle(hv)
+        except NativeError as e:
+            _refuse("identity-unverifiable", f"volume root ({e})")
+        if vol_b != vol_a:
+            _refuse("identity-unverifiable", "the GUID root is another volume")
+        try:
+            fs_c, serial_c = api.volume_info_by_handle(h)  # 7
+        except NativeError as e:
+            _refuse("identity-unverifiable", str(e))
+        if fs_c != "NTFS" or not serial_c == serial_b == vol_a & 0xFFFFFFFF:
+            _refuse("identity-unverifiable", "volume serials disagree")
+        try:  # 8
+            api.remote_protocol_info(h)
+        except NativeError as e:
+            if e.code != ERROR_INVALID_PARAMETER:
+                _refuse("identity-unverifiable", f"remote protocol query ({e})")
+        else:
+            _refuse("unsupported-volume", "a network volume")
+        try:  # 9
+            again = api.file_id_info(h)
+            guid_again = api.final_path(h, VOLUME_NAME_GUID)
+            dos = api.final_path(h, VOLUME_NAME_DOS)
+        except NativeError as e:
+            _refuse("identity-unverifiable", str(e))
+        if again != (vol_a, fid_a) or guid_again != guid:
+            _refuse("identity-unverifiable", "the volume mapping changed while it was checked")
+        return BoundVolume(vol_a, guid_root, fid_a, dos, fs_b)
+    finally:
+        api.close_handle(h)

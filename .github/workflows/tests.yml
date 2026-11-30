@@ -19,12 +19,58 @@ jobs:
         run: uv run ruff check .
       - name: Format
         run: uv run ruff format --check .
+      - name: Second NTFS volume for the real cross-volume gate (B46)
+        # A disposable 64 MB VHDX in the runner's temp folder, formatted NTFS and given a free
+        # letter; nothing touches the runner's own disks. The tests never trust the letter:
+        # they bind both volumes with P1 and require a different vol64 and volume GUID. If this
+        # step can't provide the volume, it fails, and so does the job (the gate is mandatory)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $letter = [char[]](90..68) | Where-Object { -not (Test-Path "$($_):\") } |
+            Select-Object -First 1
+          if (-not $letter) { throw "no free drive letter for the test volume" }
+          $vhd = Join-Path $env:RUNNER_TEMP "b46-xvol.vhdx"
+          @(
+            "create vdisk file=`"$vhd`" maximum=64 type=expandable",
+            "select vdisk file=`"$vhd`"",
+            "attach vdisk",
+            "create partition primary",
+            "format fs=ntfs quick label=B46XVOL",
+            "assign letter=$letter"
+          ) | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP "b46-xvol.txt")
+          diskpart /s (Join-Path $env:RUNNER_TEMP "b46-xvol.txt")
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed ($LASTEXITCODE)" }
+          $root = "$($letter):\xvol"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "MYLIBRARY_CROSS_VOLUME_ROOT=$root" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Get-Volume -DriveLetter $letter | Format-List DriveLetter, FileSystem, DriveType, Size
       - name: Tests
         # -rs lists every skipped test with its reason. The link-security tests (symlinks, hard
-        # links) must run here: if this runner can't create the links, they fail, not skip
+        # links) must run here: if this runner can't create the links, they fail, not skip.
+        # The same for the real cross-volume tests (B46): without a verified second NTFS
+        # volume they fail here, never skip
         env:
           MYLIBRARY_REQUIRE_LINK_TESTS: "1"
+          MYLIBRARY_REQUIRE_CROSS_VOLUME: "1"
         run: uv run pytest -q -rs
+      - name: Remove the disposable test volume (B46)
+        # Always, also after a partly failed provisioning or failed tests. Only the exact VHDX
+        # this job created in its own temp folder is touched (by its file path, never by a disk
+        # number): dismounted if attached, then deleted with the diskpart script. A dismount
+        # that fails makes this step fail visibly instead of leaving it attached
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vhd = Join-Path $env:RUNNER_TEMP "b46-xvol.vhdx"
+          $script = Join-Path $env:RUNNER_TEMP "b46-xvol.txt"
+          if (Test-Path -LiteralPath $vhd) {
+            $image = Get-DiskImage -ImagePath $vhd -ErrorAction SilentlyContinue
+            if ($image -and $image.Attached) { Dismount-DiskImage -ImagePath $vhd | Out-Null }
+            [System.IO.File]::Delete($vhd)
+          }
+          if (Test-Path -LiteralPath $script) { [System.IO.File]::Delete($script) }
 
   # The reader in Microsoft Edge (tests/browser/, Playwright): each test on its own temporary
   # library and settings, its own server; nothing is downloaded while the tests run.

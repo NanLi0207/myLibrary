@@ -619,6 +619,7 @@ the reader moves between members.
   message states what the file was read back to hold, and never blames another program. Limits: on Windows, readers that keep the file open can block a save (D3, accepted);
   byte-range locks on network shares untested; a killed process's lock is released on the
   operating system's timing; a process killed mid-save can leave a temporary file next to it.
+- **DS-10** [B46 第 0 阶段，Codex 第 3 轮批准提交和 CI，CI 验证待完成 B46 Phase 0, approved for commit and CI by Codex Round 3; CI verification pending] 归档移动和记录的安全基础 The safety foundation for archive moves and operation records：`scripts/fsguard.py`（按句柄的身份、持有的文件夹、守卫文件、P11 持久记录、残留和裁决表、退休程序、`LIVE_GAP`/`GapSession`、`DocTxnLock`、PDF 准入 handle-bound identity, held folders, guard files, P11 durable records, remnants and the verdict map, the retirement procedure, `LIVE_GAP`/`GapSession`, `DocTxnLock`, PDF admission）和 `scripts/safe_move.py`（带保护的放置序列及其恢复 the guarded placement sequence and its recovery），按共享文件系统安全契约 v10（B46 计划 rev. 10）per the shared filesystem-safety contract v10 (B46 plan rev. 10)。只支持经过验证的本地 NTFS，没有按路径的退路 Verified local NTFS only, no pathname fallback。尚无生产调用方使用（第 1 阶段迁移）No production caller uses it yet (Phase 1 migrates them)。 独立放置持有 `LIVE_GAP`（以及有文档范围时的 `DocTxnLock`），从 INTENT 之前到退休结算完成（所有者决定，2026-11-30）Standalone placements own `LIVE_GAP` (and, when scoped, their document's `DocTxnLock`) from before INTENT through retirement accounting (owner decision, 2026-11-30)。
 
 ---
 
