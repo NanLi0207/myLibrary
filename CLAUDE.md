@@ -104,8 +104,10 @@ library's folders).
 - Long jobs check `library_jobs._stopping` at safe points.
 - B46 (Phase 0 accepted: `0b21d95`, CI run 46421197521): `scripts/fsguard.py` and
   `scripts/safe_move.py` are the shared filesystem-safety foundation (contract v10, frozen in
-  `.cache/m7.1-evidence/approved/`). Phase 1 batch 1 (approved by Codex Round 6, awaiting CI): `move_to_archive`,
-  `remove_book` (T3, `scripts/document_removal.py`) and `recover_operations` go through them;
+  `.cache/m7.1-evidence/approved/`). Phase 1 batch 1 (done and accepted: `b734c1e`, CI run
+  46660559622 attempt 2; audit trail in `.cache/m7.1-evidence/b46-phase1/batch1/`; next:
+  Batch 2 planning, owner-authorized only): `move_to_archive`, `remove_book` (T3,
+  `scripts/document_removal.py`) and `recover_operations` go through them;
   T1/T2 and PDF-route/backup admission follow. Archive moves, installs, rollbacks and operation
   records go through them; never add a pathname rename, copy-and-delete or overwrite fallback.
   A record retires only inside the LIVE_GAP session (`retire_record` requires it); T3 decides
