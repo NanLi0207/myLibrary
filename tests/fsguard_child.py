@@ -10,13 +10,17 @@ line to let it go on. An optional match restricts the hook to calls whose contex
 """
 
 import os
+import site
 import sys
 from pathlib import Path
 
-import fsguard as fg
-import fsguard_support as fs
-import safe_move as sm
-import synthetic_txn as st
+for _dir in filter(None, os.environ.get("FSGUARD_CHILD_SITE", "").split(os.pathsep)):
+    site.addsitedir(_dir)  # (the venv's packages, for production modules)
+
+import fsguard as fg  # noqa: E402 (after the site setup above)
+import fsguard_support as fs  # noqa: E402 (after the site setup above)
+import safe_move as sm  # noqa: E402 (after the site setup above)
+import synthetic_txn as st  # noqa: E402 (after the site setup above)
 
 LIB = Path(os.environ["FSGUARD_CHILD_LIBRARY"])
 
@@ -72,6 +76,17 @@ def main(argv: list[str]) -> None:
         block_at(hook_registry(point), point, match, int(nth))
         res = sm.archive_move(LIB / source, parts, library=LIB, doc_id=doc)
         print("RESULT", res.outcome, res.reason)
+    elif scenario == "addbook-remove":  # addbook-remove <point> <match> <nth> <doc>
+        point, match, nth, doc = args
+        os.environ["MYLIBRARY_LIBRARY"] = str(LIB)  # (the production module, on this library)
+        import add_book
+
+        block_at(fg.HOOKS, point, match, int(nth))
+        try:
+            add_book.remove_book(doc, dry_run=False, yes=True)
+            print("RESULT committed")
+        except OSError as e:
+            print("RESULT", type(e).__name__, e)
     elif scenario == "escape":  # escape <point> <match> <nth> <outside> <source rel> <parts...>
         point, match, nth, outside, source, *parts = args
         escape_through_junction(Path(outside))

@@ -69,6 +69,19 @@ def archive_names(name: str) -> Iterator[str]:
         yield f"{stem}-{n}{suffix}"
 
 
+def removed_names(name: str, today: str | None = None) -> Iterator[str]:
+    """The archive's existing names (add_book.archive_target): the name, then
+    <stem>-removed-<date><suffix>, then <stem>-removed-<date>-2<suffix>, -3, ..."""
+    from datetime import date
+
+    yield name
+    stem, suffix = os.path.splitext(name)
+    base = f"{stem}-removed-{today or date.today().isoformat()}"
+    yield f"{base}{suffix}"
+    for n in range(2, MAX_NAMES + 1):
+        yield f"{base}-{n}{suffix}"
+
+
 def keep_names(keep: str, style: Callable[[int], str]) -> Callable[[str], Iterator[str]]:
     """`keep` first, then style(2), style(3), ... (T2's existing suffix styles)."""
 
@@ -173,7 +186,13 @@ class Session:
         try:
             rel = here.relative_to(Path(os.path.abspath(self.library)))
         except ValueError:
-            raise fg.FsRefused("unsafe-destination", f"{here} is outside the library") from None
+            # Another spelling of the same place (an 8.3 short name, say): compared by their
+            # real forms. Only names the parts; the held chain still decides containment
+            try:
+                rel = safe_io.real_path(here).relative_to(safe_io.real_path(self.library))
+            except ValueError, OSError:
+                raise fg.FsRefused("unsafe-destination",
+                                   f"{here} is outside the library") from None  # fmt: skip
         return [fg.check_part(p) for p in rel.parts]
 
     def archive_move(self, source, parts, *, name_policy=archive_names, precheck=None,
@@ -756,10 +775,10 @@ def _retire(sess: Session, rec: fg.RecordCtl, result: MoveResult) -> None:
 
 
 def _retire_quiet(sess: Session, rec: fg.RecordCtl) -> bool:
-    if rec.slot is not rec.data:  # inside a transaction: the caller retires
-        return False
+    if rec.slot is not rec.data or rec.gap is None:  # (a transaction's caller retires; and
+        return False  # retirement happens only inside the LIVE_GAP session)
     try:
-        return fg.retire_if_clean(sess.ops, rec.name)
+        return fg.retire_if_clean(sess.ops, rec.name, rec.gap)
     except OSError:
         return False
 
@@ -831,10 +850,15 @@ def _recovery_pass(ctx: RecoveryCtx, names: list[str], held_docs: set, resolvers
             report.messages.append(f"{name}: in progress (another writer holds its document)")
             continue
         data, status = ops.read(name)
+        if status == "missing":  # listed under LIVE_GAP, gone before it was read: not retired
+            report.kept.append(name)  # by the retirement procedure (which needs LIVE_GAP)
+            report.messages.append(f"{name}: vanished without the retirement procedure; "
+                                   "reported")  # fmt: skip
+            continue
         problem = fg.validate_record(name, data, status)
         if problem:
             report.kept.append(name)
-            report.messages.append(f"{name}: kept ({problem}); its PDFs stay closed")
+            report.messages.append(f"{name}: kept as it is ({problem}); not acted on")
             continue
         resolver = resolvers.get(parsed.kind)
         if resolver is None:
@@ -856,10 +880,11 @@ def _recovery_pass(ctx: RecoveryCtx, names: list[str], held_docs: set, resolvers
             report.kept.append(name)
     report.map = rmap = fg.reconcile_remnants(ops, ctx.gap, resolved)
     for remnant in rmap.pending:
-        report.messages.append(f"{remnant}: unreadable now (pending evidence); its veto stays")
+        report.messages.append(f"{remnant}: unreadable now (pending evidence); kept, and the "
+                               "records it may belong to aren't retired")  # fmt: skip
     for remnant in rmap.unverdicted:
-        report.messages.append(f"{remnant}: no authoritative record explains it; kept, veto "
-                               "stays")  # fmt: skip
+        report.messages.append(f"{remnant}: no authoritative record explains it; kept, and "
+                               "the records it may belong to aren't retired")  # fmt: skip
     if not rmap.authorizes:
         report.messages.append(f"{fg.MAP_NAME}: {rmap.status} {rmap.outcome or ''}: no "
                                "retirement in this pass")  # fmt: skip
@@ -871,7 +896,7 @@ def _recovery_pass(ctx: RecoveryCtx, names: list[str], held_docs: set, resolvers
         if all(r in rmap.verdicts and fg._matches(rmap.verdicts[r], evidence[r])
                for r in remnants):  # fmt: skip
             try:
-                fg.retire_record(ops, name)
+                fg.retire_record(ops, name, ctx.gap)
                 report.retired.append(name)
             except OSError as e:
                 report.messages.append(f"{name}: couldn't be retired ({e}); kept")
@@ -1010,26 +1035,10 @@ def check_destination_parts(sess: Session, parts: list[str], name: str) -> str:
         plan.close()
 
 
-def hold_verified(path: str, kind: str, identity: dict) -> fg.OpenedSource | None:
-    """Open the object found at `path` with P5 (no other process can write, rename or delete
-    it while held) and verify it again through that handle: the recorded identity, the same
-    final path (containment), one link. None if any of that fails."""
-    try:
-        held = fg.open_source(path, kind)
-    except OSError, fg.FsRefused:
-        return None
-    if still_verified(held, path, identity):
-        return held
-    held.close()
-    return None
-
-
-def still_verified(held: fg.OpenedSource, path: str, identity: dict) -> bool:
-    try:
-        now = held.current()
-    except ps.NativeError:
-        return False
-    return now.matches(identity) and fg.same_path(now.dos_path, path) and unique_link(now)
+# The held check recovery and terminal admission share (one definition, in fsguard: it must
+# not import safe_move): P5 open, then the recorded identity, the same final path, one link
+hold_verified = fg.hold_verified
+still_verified = fg.still_verified
 
 
 def _settle(rec: fg.RecordCtl, final: str, where: str, state: str,

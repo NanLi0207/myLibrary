@@ -15,6 +15,7 @@ import add_book
 import book_meta
 import book_search
 import catalog
+import document_removal
 import library_page
 import notes_store
 import ocr_pdf
@@ -375,7 +376,20 @@ def _check_catalog_repeats() -> list[dict]:
                 jobs.append(job)
                 continue
             # Its tombstone points to the one kept: its reading history counts for that one
-            add_book.remove_book(pair["drop"], dry_run=False, yes=True, merged_into=pair["keep"])
+            try:
+                add_book.remove_book(pair["drop"], dry_run=False, yes=True,
+                                     merged_into=pair["keep"])  # fmt: skip
+            except (document_removal.RemovalRefused, document_removal.RemovalIncomplete) as e:
+                # B46 T3: refused (both entries kept, nothing archived) or stopped part-way
+                # (its record is kept; the next start finishes or reports it)
+                kept = ("both entries were kept" if isinstance(e, document_removal.RemovalRefused)
+                        else "the removal is unfinished")  # fmt: skip
+                job = _new_job("repeat", file=name[pair["drop"]])
+                _finish(job, "error", f"“{keep}” is in the library twice ({pair['reason']}): "
+                        f"your work was copied to {name[pair['keep']]}, but "
+                        f"{name[pair['drop']]} couldn't be merged away: {e}; {kept}")  # fmt: skip
+                jobs.append(job)
+                continue
             job = _new_job("repeat", file=name[pair["drop"]])
             why = f" (it has {pair['why']})" if pair["why"] != "the same" else ""
             work = f"; your work moved over: {', '.join(moved)}" if moved else ""

@@ -602,6 +602,16 @@ The PDF, notes and scripts move to `archive/`; **nothing is deleted**. The id is
 its title. To bring it back, move its files back and run `add_book.py`. If you only delete the
 PDF, the card stays and says "PDF missing"; its notes and scripts still open.
 
+移进 `archive/` 需要书库位于本地 NTFS 驱动器（Windows）上：myLibrary 通过文件自身的句柄移动它，从不经过链接或联接移到书库以外，也从不覆盖任何东西。在其他驱动器上（网络共享、FAT、exFAT、ReFS）会被拒绝，什么都不改动；本身是链接或联接的项目不会被移动。移除、⟳ Refresh 合并重复条目、相同文件的副本移进 `archive/`（被拒绝时它留在原处，并有说明）和章节刷新的旧模板都是如此。移除被中断时，下次启动会完成它或报告它；在此之前这份文档不接受新的笔记。
+Moving into `archive/` needs the library on a local NTFS drive (Windows): myLibrary moves each
+item through its own handle, never through a link or junction to a place outside the library,
+and never over anything. On other drives (network shares, FAT, exFAT, ReFS) it is refused and
+nothing is changed; an item that is itself a link or junction isn't moved. This applies to
+removing, to Refresh merging a repeated entry, to an identical copy going to `archive/` (when
+refused, it stays where it was, with a message) and to a chapter refresh's old templates. An
+interrupted removal is finished or reported at the next start; until then that document takes
+no new notes.
+
 如果文档信息有误（作者、年份、标题），用 [4.4](#44-从终端添加--adding-from-the-terminal) 中的 `--author/--year/--title` 重新运行；书库页面上还没有修改信息的界面。
 If a document's details are wrong (author, year, title), rerun with `--author/--year/--title`
 as in [4.4](#44-从终端添加--adding-from-the-terminal); there's no page for editing details yet.

@@ -147,6 +147,11 @@ def child_env(lib: Path) -> dict:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(SCRIPTS), str(HERE)])
     env["FSGUARD_CHILD_LIBRARY"] = str(lib)
+    # The venv's packages (pypdf, ...) for a child that imports production modules: added by
+    # the child itself with site.addsitedir (still one process, so a kill is real)
+    import site
+
+    env["FSGUARD_CHILD_SITE"] = os.pathsep.join(site.getsitepackages())
     return env
 
 

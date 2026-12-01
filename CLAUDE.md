@@ -102,11 +102,26 @@ library's folders).
   of it.
 - Multi-step operations that must not be cut off by Quit run inside `safe_io.critical()`.
 - Long jobs check `library_jobs._stopping` at safe points.
-- B46 Phase 0 (approved for commit and CI by Codex Round 3; CI pending): `scripts/fsguard.py` and
+- B46 (Phase 0 accepted: `0b21d95`, CI run 46421197521): `scripts/fsguard.py` and
   `scripts/safe_move.py` are the shared filesystem-safety foundation (contract v10, frozen in
-  `.cache/m7.1-evidence/approved/`); no production caller uses them yet. Once Phase 1 migrates
-  the callers, archive moves, installs, rollbacks and operation records go through them; never
-  add a pathname rename, copy-and-delete or overwrite fallback.
+  `.cache/m7.1-evidence/approved/`). Phase 1 batch 1 (approved by Codex Round 6, awaiting CI): `move_to_archive`,
+  `remove_book` (T3, `scripts/document_removal.py`) and `recover_operations` go through them;
+  T1/T2 and PDF-route/backup admission follow. Archive moves, installs, rollbacks and operation
+  records go through them; never add a pathname rename, copy-and-delete or overwrite fallback.
+  A record retires only inside the LIVE_GAP session (`retire_record` requires it); T3 decides
+  only from authoritative catalog evidence (`document_removal.CatalogEvidence`, never a .bak):
+  a row is absent only in a strictly parsed, valid catalog (`catalog.verified_rows`); a present
+  tombstone key with a malformed value (null too) is damage; the row and the tombstone change
+  only from the active version just verified, under their locks (`catalog.remove_verified`,
+  `retire_exact`, `unretire_exact`; ordinary reads and writes stay as they are); its record
+  accounts for all three candidates (moved or verified absent), each bound to the document
+  (`document_removal.candidate_places`; an archived target only where its placement evidence
+  says, on the document's archive folder), and retires inside its LIVE_GAP session (owner
+  decision, 2026-11-30). Records and the verdict map are read only through
+  `fsguard.Operations.read`, decoded strictly (`safe_io.strict_loads`); remnant content keeps
+  v10's own reading (`remnant_evidence`). Terminal admission (`removal_settled`) and recovery
+  share one held-object check (`fsguard.hold_verified`: identity, final path, one link),
+  held through the decision.
   Standalone placements own `LIVE_GAP` (scoped ones also their `DocTxnLock`) from before
   INTENT through retirement accounting (owner decision, 2026-11-30; Codex Round 3);
   a `GapSession` comes only from `live_gap()`, and a source only from the session's own

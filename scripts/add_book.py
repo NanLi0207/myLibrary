@@ -46,10 +46,13 @@ from pathlib import Path
 
 import book_meta
 import catalog
+import document_removal
+import fsguard
 import library_page
 import notes_store
 import paths
 import safe_io
+import safe_move
 import shelves
 import subjects
 import thesis_meta
@@ -235,9 +238,21 @@ def refresh_chapters(pdf: Path, dry_run: bool) -> None:
     # headings and empty bullets, and a heading may still be one you typed. One with the same
     # name as a chapter about to be written simply stays (write_chapter_notes keeps it).
     new_names = {chapter_filename(ch) for ch in chapters}
+    done = 0
     for note in old:
         if note not in kept and note.name not in new_names:
-            moved = move_to_archive(note, folder=f"notes/{notes_dir.name}")
+            try:
+                moved = move_to_archive(note, folder=f"notes/{notes_dir.name}")
+            except ArchiveMoveRefused as e:
+                after = (f"{done} 个旧模板已移进 archive/ / {done} old template(s) were already "
+                         "moved to archive/" if done else "其他什么都没有改动 / nothing else was "
+                         "changed")  # fmt: skip
+                raise ArchiveMoveRefused(
+                    f"{e} — 旧的章节模板无法归档，章节刷新已停止 / the old chapter templates "
+                    f"couldn't be archived; the refresh stopped; {after}",
+                    e.result,
+                ) from None
+            done += 1
             print(f"  -> {note.name} moved to {moved.relative_to(ARCHIVE.parent).as_posix()}")
     write_chapter_notes(notes_dir, chapters)
     if readme.exists():
@@ -270,7 +285,7 @@ def archive_target(path: Path, folder: str = "") -> Path:
     taken, <name>-removed-<date>, then -2, -3, ...: never anything already in the archive."""
     base = ARCHIVE / (folder or path.parent.name) / path.name
     target, n = base, 1
-    while target.exists():
+    while os.path.lexists(safe_io._os_path(target)):  # (a link, even dangling, is taken)
         extra = f"-{n}" if n > 1 else ""
         target = base.with_name(f"{path.stem}-removed-{date.today()}{extra}{path.suffix}")
         n += 1
@@ -509,9 +524,6 @@ def sharing_note(meta: Meta, doc_id: str = "") -> str:
     )
 
 
-_archive_lock = threading.Lock()  # choosing a free archive name and taking it: one step
-
-
 def _library_item(path: Path, folders_ok=("books", "papers", "theses", "notes", "examples")):
     """Refuse anything that isn't inside one of the library's own folders: never the library
     itself, the archive, a folder like books/ as a whole, or anything outside."""
@@ -523,15 +535,120 @@ def _library_item(path: Path, folders_ok=("books", "papers", "theses", "notes", 
         raise ValueError(f"refusing to move {path}: it isn't an item in the library's folders")
 
 
+class ArchiveMoveRefused(OSError):
+    """Nothing was moved into the archive (B46): the message says why (bilingual). `result` is
+    the guarded placement's MoveResult (None when it couldn't start)."""
+
+    def __init__(self, message: str, result=None):
+        super().__init__(message)
+        self.result = result
+
+
+class ArchiveMoveUncertain(OSError):
+    """A move into the archive couldn't be confirmed: its operation record is kept and
+    myLibrary checks it at the next start (recover_operations)."""
+
+    def __init__(self, message: str, result=None):
+        super().__init__(message)
+        self.result = result
+
+
+def _archive_refusal(name: str, res) -> str:
+    """The bilingual message for a refused move into the archive (B46 sections 3 and 5)."""
+    reason, detail = res.reason, res.detail
+    tail_zh, tail_en = _effects_tail(res)
+    if reason == "source-redirected":
+        zh = f"{name} 是指向别处的链接（或联接），所以 myLibrary 不会把它移进归档"
+        en = (f"{name} is a link (or junction) to another place, so myLibrary won't move it into "
+              "the archive")  # fmt: skip
+        return f"{zh}{tail_zh} / {en}{tail_en}. Remove the link yourself if you no longer need " \
+            "it, or move the real files into the library first."  # fmt: skip
+    if reason == "cross-volume":
+        zh = f"{name} 与书库的 archive/ 不在同一个驱动器上，无法安全移动"
+        en = (f"{name} is on a different drive than the library's archive/, so it can't be "
+              "moved there safely")  # fmt: skip
+    elif reason in ("unsupported-volume", "identity-unverifiable"):
+        zh = f"移进 archive/ 需要书库位于本地 NTFS 驱动器上（{detail}）"
+        en = f"moving into archive/ needs the library on a local NTFS drive ({detail})"
+    elif reason == "busy":
+        zh = f"{name} 正被另一个程序使用，请关闭它后再试"
+        en = f"{name} is in use by another program; close it and try again"
+    elif reason == "unsafe-destination":
+        zh = "archive/ 中应是文件夹的位置是链接或联接，不安全"
+        en = f"the archive folder isn't safe ({detail})"
+    elif reason == "escaped-returned":
+        zh = f"{name} 曾短暂出现在书库之外，已放回原处并核实"
+        en = f"{name} {detail}"
+    else:
+        zh = f"{name} 无法移进 archive/（{reason}）"
+        en = f"{name} couldn't be moved into archive/ ({reason}: {detail})"
+    return f"{zh}{tail_zh} / {en}{tail_en}"
+
+
+def _effects_tail(res) -> tuple[str, str]:
+    """What a refused placement still did, from its confirmed effects: nothing; empty folders
+    created; an empty marker file whose removal isn't verified; or a move that was returned
+    (verified). "nothing was changed" only when nothing was."""
+    import json as _json
+
+    created = [p.name for p in res.created_dirs]
+    markers = []
+    for e in res.effects:
+        if e.kind in ("guard", "guard-outside"):
+            try:
+                removal = _json.loads(e.detail).get("removal") if e.detail else "verified"
+            except ValueError:
+                removal = "uncertain"
+            if removal != "verified":
+                markers.append(e.path)
+    moved = any(e.kind == "moved" and e.confirmed for e in res.effects)
+    zh, en = [], []
+    if moved:
+        zh.append("它被移动后又放回了原处（已核实）")
+        en.append("it was moved and then returned to its place (verified)")
+    if created:
+        zh.append(f"在 archive/ 里新建了空文件夹 {', '.join(created)}")
+        en.append(f"empty folders were created in archive/ ({', '.join(created)})")
+    if markers:
+        zh.append(f"一个空的标记文件可能仍在 {', '.join(markers)}")
+        en.append(f"an empty marker file may remain at {', '.join(markers)} (its removal "
+                  "isn't verified)")  # fmt: skip
+    if not (moved or created or markers):
+        return "：什么都没有改动", ": nothing was changed"
+    return "；" + "；".join(zh), "; " + "; ".join(en)
+
+
+def removed_names(name: str):
+    """archive_target's names, for the guarded placement."""
+    return safe_move.removed_names(name)
+
+
 def move_to_archive(path: Path, folder: str = "") -> Path:
     """Move a file or folder to archive/<its folder>/ (never deleted, never over anything
-    already archived); returns where it went."""
+    already archived); returns where it went. Through the guarded placement (B46: its own
+    handle, a guarded destination, no-clobber, a durable record; verified local NTFS only):
+    a refusal raises ArchiveMoveRefused (nothing moved), an unconfirmed move
+    ArchiveMoveUncertain (its record is kept for the next start)."""
     _library_item(path)
-    with _archive_lock, safe_io.critical():
-        target = archive_target(path, folder)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        path.rename(target)
-    return target
+    parts = [p for p in (folder or path.parent.name).split("/") if p]
+    try:
+        res = safe_move.archive_move(path, parts, name_policy=removed_names, library=LIBRARY)
+    except (OSError, fsguard.FsRefused) as e:  # (it couldn't even start: e.g. not Windows)
+        raise ArchiveMoveRefused(
+            f"无法移进 archive/：什么都没有改动 / {path.name} couldn't be moved into archive/ "
+            f"({e}): nothing was changed"
+        ) from None
+    if res.outcome == "moved":
+        return ARCHIVE.joinpath(*parts, res.target.name)  # (in the library's own spelling)
+    if res.outcome == "refused":
+        raise ArchiveMoveRefused(_archive_refusal(path.name, res), res)
+    where = f"; last verified at {res.last_verified}" if res.last_verified else ""
+    raise ArchiveMoveUncertain(
+        f"无法确认 {path.name} 是否已移进 archive/；myLibrary 会在下次启动时检查 / moving "
+        f"{path.name} into archive/ couldn't be confirmed ({res.detail}){where}; myLibrary "
+        f"checks it at the next start (record: {res.record})",
+        res,
+    )
 
 
 def library_pdf(row: dict) -> Path:
@@ -895,14 +1012,17 @@ def find_document(name_or_id: str) -> dict | None:
 
 def remove_book(doc_id: str, dry_run: bool, yes: bool, merged_into: str = "") -> None:
     """Take a document out of the library; its PDF, notes and scripts move to archive/. It
-    leaves a tombstone (catalog.retire): "removed", or "merged" into `merged_into` (the
+    leaves a tombstone (catalog.retire_exact): "removed", or "merged" into `merged_into` (the
     document that got its work), so references to its id keep an answer."""
     row = catalog.load(CATALOG).get(doc_id)
     if row is None:
         print(f"No document {doc_id} in catalog.csv.")
         return
     try:
-        candidates = [library_pdf(row), notes_dir_of(row), examples_dir_of(row)]
+        library_pdf(row)  # (its checks: a proper PDF name, and not a folder)
+        # The complete candidate set from the one derivation T3 validates and recovers with
+        items = document_removal.candidates(LIBRARY, row)
+        candidates = [item.path for item in items]
         existing = [p for p in candidates if p.exists()]
     except BaseException:
         # Nothing of it changed yet: if a merge closed it (merge_into), it takes writes again
@@ -924,42 +1044,34 @@ def remove_book(doc_id: str, dry_run: bool, yes: bool, merged_into: str = "") ->
         if answer.strip().lower() not in ("y", "yes"):
             print("Nothing changed.")
             return
-    # All or nothing: if a step fails, what was already moved goes back, the tombstone is taken
-    # back and the entry stays. The tombstone comes first: never a moment without an answer.
-    moved: list[tuple[Path, Path]] = []
+    # One document-scoped transaction (B46 T3, document_removal): the tombstone first, then
+    # every item through the guarded placement under one durable record; before its commit
+    # boundary a failure is rolled back with durable announcements, after it nothing is rolled
+    # back and the next start finishes or reports it. FA-03: no write is admitted into its
+    # notes from the start, and those admitted before are published before anything moves.
+    for item in items:
+        item.present = item.path in existing
+    event = "merged" if merged_into else "removed"
     with FILING, safe_io.critical():
-        # No write is admitted into its notes from now, and those admitted before are
-        # published before anything moves (a late one would recreate the folder): FA-03
-        notes_store.begin_retiring(doc_id)
-        event = "merged" if merged_into else "removed"
         try:
-            catalog.retire(CATALOG, doc_id, event, row, into=merged_into)
-        except BaseException:
-            notes_store.end_retiring(doc_id)  # (no tombstone: nothing changed, it stays open)
-            raise
-        try:
-            for p in existing:
-                moved.append((p, move_to_archive(p)))
-            catalog.remove(CATALOG, doc_id)
-        except BaseException:
-            undone = True
-            for original, archived in reversed(moved):
-                try:
-                    archived.rename(original)
-                except OSError as e:
-                    undone = False
-                    print(f"  ! couldn't move {archived} back to {original}: {e}")
-            try:
-                catalog.unretire(CATALOG, doc_id)
-            except Exception as e:
-                undone = False
-                print(f"  ! couldn't take its tombstone back: {e}")
-            undone = undone and all(safe_io.exists(o) and not safe_io.exists(a) for o, a in moved)
-            if undone:
-                notes_store.end_retiring(doc_id)  # (all back as it was: it takes writes again)
-            else:  # half moved: no write may land in it until it is put right by hand
-                print("  ! it stays closed to new notes and images until this is put right")
-            raise
+            outcome = document_removal.remove(
+                LIBRARY,
+                CATALOG,
+                doc_id,
+                row,
+                items,
+                event=event,
+                into=merged_into,
+                pdf_lock_path=candidates[0],
+            )
+        except document_removal.RemovalRefused:
+            raise  # (nothing changed; it takes writes again)
+    if outcome.state == "rolled-back":
+        raise document_removal.RemovalRefused(outcome.message)
+    if outcome.state != "committed":
+        for line in outcome.items:
+            print(f"  ! {line}")
+        raise document_removal.RemovalIncomplete(outcome.message)
     forget_chapter_pages(doc_id)
     print("Done. To restore it, move the files back from archive/ and run add_book.py.")
 
@@ -1054,7 +1166,47 @@ def _undo_rename(plan: dict) -> list[str]:
 
 
 def recover_operations() -> list[str]:
-    """At start: put back any rename an interruption left halfway (see rename_document)."""
+    """At start (before the server serves anything): put back any rename an interruption left
+    halfway (see rename_document), then resolve every interrupted archive operation (B46:
+    placements and document removals) from its durable record and current evidence."""
+    done = _recover_renames()
+    return done + _recover_archive_operations()
+
+
+def _recover_archive_operations() -> list[str]:
+    folder = operations_dir()
+    try:
+        names = os.listdir(safe_io._os_path(folder)) if safe_io.exists(folder) else []
+    except OSError as e:
+        return [f"! .myLibrary/operations/ can't be listed ({e}); interrupted archive "
+                "operations weren't checked"]  # fmt: skip
+    pending = [n for n in names if fsguard.REMNANT_RE.match(n)
+               or ((p := fsguard.parse_record_name(n)) and p.kind != "rename")]  # fmt: skip
+    if not pending:
+        return []  # (nothing to resolve: no lock is taken, nothing is opened)
+    if sys.platform != "win32":
+        return [
+            f"! {len(pending)} interrupted archive operation file(s) in "
+            ".myLibrary/operations/ need myLibrary on Windows to be finished; kept"
+        ]
+    try:
+        report = safe_move.recover(LIBRARY, {"remove": document_removal.make_resolver(CATALOG)})
+    except Exception as e:  # (never stops the start: the records stay as they are)
+        return [f"! interrupted archive operations couldn't be checked ({e}); their records "
+                "are kept"]  # fmt: skip
+    out = [f"an interrupted archive operation was finished ({name})" for name in report.retired]
+    out += [f"! {message}" for message in report.messages]
+    out += [f"! {name}: kept unresolved (see .myLibrary/operations/); PDF serving doesn't "
+            "check these records yet" for name in report.kept
+            if not any(name in message for message in report.messages)]  # fmt: skip
+    # An unfinished removal stays closed to new notes; a verified rollback whose record is
+    # retained only for a remnant doesn't (that remnant keeps its own veto)
+    for doc_id in document_removal.unfinished_documents(LIBRARY, report.resolved):
+        notes_store.begin_retiring(doc_id)
+    return out
+
+
+def _recover_renames() -> list[str]:
     done = []
     folder = operations_dir()
     for journal in sorted(folder.glob("rename-*.json")) if folder.exists() else []:
@@ -1281,8 +1433,15 @@ def handle_repeat(
     if dry_run:
         return False, f"{marked}would be moved to archive/"
     added = fill_details(doc_id, meta)
-    kept = move_to_archive(path)
     details = f"added its {', '.join(added)} to the entry; " if added else ""
+    try:
+        kept = move_to_archive(path)
+    except ArchiveMoveRefused as e:
+        return False, (f"{marked}{details}this copy wasn't moved to archive/, so it was left in "
+                       f"{path.parent.name}/{path.name}: {e}. Delete it yourself if you don't "
+                       "need it")  # fmt: skip
+    except ArchiveMoveUncertain as e:
+        return False, f"{marked}{details}{e}"
     return False, f"{marked}{details}this copy was moved to archive/{kept.parent.name}/{kept.name}"
 
 
@@ -1550,7 +1709,10 @@ def main() -> None:
     if args.remove:
         if not (doc := find_document(args.remove)):
             sys.exit(f"No document named {args.remove} (or with that id) in catalog.csv.")
-        remove_book(doc["id"], args.dry_run, args.yes)
+        try:
+            remove_book(doc["id"], args.dry_run, args.yes)
+        except (document_removal.RemovalRefused, document_removal.RemovalIncomplete) as e:
+            sys.exit(str(e))
     elif args.refresh_chapters:
         targets = [args.file.resolve()] if args.file else library_pdfs()
         for pdf in targets:

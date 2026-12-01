@@ -581,6 +581,32 @@ class OpenedSource:
 
 open_source = OpenedSource.open
 
+
+def still_verified(held: OpenedSource, path: str, identity: dict) -> bool:
+    """The held object, read again through its handle: the recorded identity, the same final
+    path (containment), and exactly one link (another hard link anywhere means it can't be
+    shown to be only where it was found)."""
+    try:
+        now = held.current()
+    except ps.NativeError:
+        return False
+    return now.matches(identity) and same_path(now.dos_path, path) and now.links == 1
+
+
+def hold_verified(path: str, kind: str, identity: dict) -> OpenedSource | None:
+    """Open the object at `path` with P5 (no other process can write, rename or delete it
+    while held) and verify it through that handle (still_verified). None if any of that fails;
+    the caller closes what it gets back. Recovery and terminal admission both use this."""
+    try:
+        held = open_source(path, kind)
+    except OSError, FsRefused:
+        return None
+    if still_verified(held, path, identity):
+        return held
+    held.close()
+    return None
+
+
 DEFINITE = {
     ps.ERROR_ALREADY_EXISTS: "exists", ps.ERROR_FILE_EXISTS: "exists",
     ps.ERROR_NOT_SAME_DEVICE: "cross-volume", ps.ERROR_SHARING_VIOLATION: "busy",
@@ -798,7 +824,11 @@ class Operations:
 
     def read(self, name: str) -> tuple[dict | None, str]:
         """(data, "ok"), (None, "missing"), (None, "damaged") or (None, "unreadable"). A
-        record held exclusively for the microseconds of its publication is waited for."""
+        record held exclusively for the microseconds of its publication is waited for. The
+        one reader of authoritative records and the verdict map (recovery, admission,
+        provenance, reconciliation, retirement): decoded strictly (safe_io.strict_loads), so a
+        repeated key at any depth or NaN/Infinity is "damaged", never a parser's choice.
+        Remnant content is not read here (remnant_evidence keeps v10's own reading)."""
         for attempt in range(safe_io.TRIES):
             try:
                 ev = read_evidence(self.path(name), keep_data=True)
@@ -812,8 +842,8 @@ class Operations:
             if ev.data is None:
                 return None, "damaged"
             try:
-                data = json.loads(ev.data.decode("utf-8"))
-            except ValueError:
+                data = safe_io.strict_loads(ev.data.decode("utf-8"))
+            except ValueError:  # (UnicodeDecodeError included)
                 return None, "damaged"
             return (data, "ok") if isinstance(data, dict) else (None, "damaged")
         return None, "unreadable"
@@ -1158,9 +1188,13 @@ class RecordCtl:
             effect.recorded = True
 
 
-def retire_record(ops: Operations, name: str) -> None:
+def retire_record(ops: Operations, name: str, gap: GapSession) -> None:
     """Retirement step 7: delete the record file through a verified handle, then flush the
-    folder. Raises OSError on any doubt (the record then stays)."""
+    folder. Raises OSError on any doubt (the record then stays). Only while LIVE_GAP is owned
+    (`gap`, the retirement procedure's one extra lock): every reader that holds LIVE_GAP (PDF
+    admission, recovery) then never sees a legitimate retirement half-way, so a record that
+    vanishes while such a reader looks at it was not retired by this procedure."""
+    require_gap(gap, ops)
     path = ops.path(name)
     h = _open(path, ps.DELETE | ps.FILE_READ_ATTRIBUTES, 7, ps.OPEN_EXISTING,
               ps.FLAG_OPEN_REPARSE_POINT)  # fmt: skip
@@ -1183,12 +1217,13 @@ def associated_remnants(ops: Operations, name: str, names: list[str] | None = No
             if (m := REMNANT_RE.match(n)) and m["record"] == name]  # fmt: skip
 
 
-def retire_if_clean(ops: Operations, name: str) -> bool:
-    """Run time: a transaction in its terminal state retires at once if its record has no
-    associated remnants; otherwise retirement is left to recovery."""
+def retire_if_clean(ops: Operations, name: str, gap: GapSession) -> bool:
+    """Run time: a transaction in its terminal state retires at once (inside its LIVE_GAP
+    session) if its record has no associated remnants; otherwise retirement is left to
+    recovery."""
     if associated_remnants(ops, name):
         return False
-    retire_record(ops, name)
+    retire_record(ops, name, gap)
     return True
 
 
@@ -1214,8 +1249,9 @@ class DocTxnLock:
     def try_acquire(self) -> bool:
         return self._acquire(0.0)
 
-    def acquire(self, timeout: float = GAP_WAIT) -> None:
-        if not self._acquire(timeout):
+    def acquire(self, timeout: float | None = None) -> None:
+        # (GAP_WAIT read now, not when this was defined: the configured wait applies)
+        if not self._acquire(GAP_WAIT if timeout is None else timeout):
             raise GapTimeout(f"document {self.doc_id} is busy")
 
     def _acquire(self, timeout: float) -> bool:
@@ -1301,7 +1337,8 @@ def remnant_evidence(ops: Operations, name: str) -> dict | None:
     if ev.sha256 is None:
         return None
     entry = {**ev.identity.as_record(), "size": ev.size, "sha256": ev.sha256}
-    try:
+    try:  # (v10's remnant reading, not the strict authoritative decoder: a remnant is never
+        # authority itself; its content only may name an op, and unparseable names none)
         content = json.loads(ev.data.decode("utf-8"))
         entry["content_op"] = content.get("op") if isinstance(content, dict) else None
     except ValueError:
@@ -1502,6 +1539,12 @@ def _check_generated(data: dict) -> str:
 
 REMOVE_TOMBSTONED = {"RETIRED", "MOVING", "MOVED_ALL", "CATALOG_REMOVING", "COMMITTED"}
 REMOVE_ALL_MOVED = {"MOVED_ALL", "CATALOG_REMOVING", "COMMITTED"}
+# A document's complete candidate set (document_removal.candidate_places), each with its one
+# kind: every remove- record accounts for each exactly once, moved ("items") or verified absent
+# ("absent", with its library-relative place); the binding of places to the document is
+# checked by the T3 resolver (document_removal._binding_problem), which knows the library
+REMOVE_KINDS = {"pdf": "file", "notes": "dir", "examples": "dir"}
+REMOVE_CANDIDATES = tuple(REMOVE_KINDS)
 ITEM_STATES = {
     "PENDING", "MOVE_ATTEMPTED", "MOVED_VERIFIED", "RETURN_ATTEMPTED", "RETURNED_VERIFIED",
     "UNRESOLVED",
@@ -1530,6 +1573,29 @@ def _check_item(it) -> str:
     return ""
 
 
+def _check_absent(items: list, absent) -> str:
+    if not isinstance(absent, list):
+        return "no absent-candidate list"
+    for it in items:
+        if REMOVE_KINDS.get(it["key"]) != it["kind"]:
+            return f"item {it['key']} isn't a removal candidate of its kind"
+    for a in absent:
+        if not (
+            isinstance(a, dict)
+            and a.get("key") in REMOVE_KINDS
+            and a.get("kind") == REMOVE_KINDS[a["key"]]
+            and _strs(a.get("rel"))
+            and len(a["rel"]) >= 2
+            and isinstance(a.get("source"), str)
+            and a["source"]
+        ):
+            return "incomplete absent-candidate evidence"
+    keys = [it["key"] for it in items] + [a["key"] for a in absent]
+    if sorted(keys) != sorted(REMOVE_CANDIDATES):
+        return "the candidates moved and absent aren't exactly the complete set"
+    return ""
+
+
 def _check_remove(data: dict) -> str:
     """T3's record (B46 section 4): exact catalog evidence, every item's identity and state,
     the tombstone from RETIRED on, and archived targets from MOVED_ALL on."""
@@ -1545,11 +1611,15 @@ def _check_remove(data: dict) -> str:
     if not isinstance(data.get("event"), str):
         return "no event"
     items = data.get("items")
-    if not (isinstance(items, list) and items):
+    if not isinstance(items, list):
         return "no items"
     for it in items:
         if problem := _check_item(it):
             return problem
+    # Every record accounts for the complete candidate set, moved or verified absent (empty
+    # items: a row-only removal); there is no form without the absent list
+    if problem := _check_absent(items, data.get("absent")):
+        return problem
     tomb = data.get("tombstone")
     if state in REMOVE_TOMBSTONED or tomb is not None:
         if not (
@@ -1602,33 +1672,44 @@ def validate_record(name: str, data: dict | None, status: str) -> str:
     return ""
 
 
-def removal_settled(data: dict, catalog) -> bool:
+def removal_settled(data: dict, catalog, root: HeldDir | None = None) -> bool:
     """A COMMITTED removal is settled only from verified evidence, never from its state label or
     a missing row alone: the row absent, the exact recorded tombstone present, and every archived
-    item found by identity (and containment) at its recorded target. `catalog` answers
-    has(doc_id) and has_tombstone(entry)."""
+    item held at its recorded target with its identity, final path and one link (recovery's own
+    held check, hold_verified), held through the decision. `catalog` answers
+    has(doc_id), has_tombstone(entry) and binds(data, root) (every candidate the record
+    accounts for is the recorded document's, each archived target the one its placement
+    evidence names; with the library's held `root`, also on the document's archive leaf)."""
     if catalog is None or data.get("state") != "COMMITTED" or _check_remove(data):
         return False
+    # Every archived object is held (P5) and verified as recovery verifies it (identity, final
+    # path at the bound target, one link) before the catalog evidence is read, and checked
+    # again through the same handles just before the answer: nothing can move, gain a link or
+    # be replaced under the decision. Every handle is closed whatever the outcome.
+    held = []
     try:
+        for it in data["items"]:
+            h = hold_verified(it["target"], it["kind"], it["identity"])
+            if h is None:
+                return False
+            held.append((h, it))
+        if not catalog.binds(data, root):
+            return False
         if catalog.has(data["doc_id"]) or not catalog.has_tombstone(data["tombstone"]["entry"]):
             return False
+        return all(still_verified(h, it["target"], it["identity"]) for h, it in held)
     except Exception:
         return False
-    for it in data["items"]:
-        try:
-            ident = read_evidence(it["target"]).identity
-        except Exception:
-            return False
-        if not (ident.matches(it["identity"]) and same_path(ident.dos_path, it["target"])):
-            return False
-    return True
+    finally:
+        for h, _it in held:
+            h.close()
 
 
-def _occupant_record(parsed: RecordName, data: dict, catalog) -> bool | None:
+def _occupant_record(parsed: RecordName, data: dict, catalog, root=None) -> bool | None:
     """Whether a valid record of the document lets its PDF be served: True/False, or None when
     that depends on the live occupant (a terminal record naming the allowed identity)."""
     if parsed.kind == "remove":
-        return removal_settled(data, catalog)
+        return removal_settled(data, catalog, root)
     if _state_in(data.get("state"), TERMINAL) and (data.get("live") or {}).get("identity"):
         return None
     return False
@@ -1647,17 +1728,20 @@ def check_operations(ops: Operations, gap: GapSession, doc_id: str | None, *,
         if LOCK_RE.match(name) or name == MAP_NAME or REMNANT_RE.match(name):
             continue
         data, status = ops.read(name)
+        # (a record that vanished since the listing, while this reader holds LIVE_GAP, wasn't
+        # retired by the retirement procedure, which runs only inside LIVE_GAP: "missing" is a
+        # problem like any other, and the veto stays)
         problem = validate_record(name, data, status)
         if problem:
             raise NotAdmitted("operations-damaged", f"{name}: {problem}")
         parsed = parse_record_name(name)
         if doc_id is None:  # the backup: no unresolved record, no unsettled document
             if data.get("state") == "UNRESOLVED" or (
-                parsed.doc_id and not _occupant_record(parsed, data, catalog)
+                parsed.doc_id and not _occupant_record(parsed, data, catalog, ops.root)
             ):
                 raise NotAdmitted("unresolved", name)
         elif parsed.doc_id == doc_id:
-            verdict = _occupant_record(parsed, data, catalog)
+            verdict = _occupant_record(parsed, data, catalog, ops.root)
             if verdict is False:
                 raise NotAdmitted("unresolved", name)
             if verdict is None:
@@ -1738,7 +1822,7 @@ def classify_generated(ops: Operations, path: str) -> Classification:
         if LOCK_RE.match(name) or name == MAP_NAME or REMNANT_RE.match(name):
             continue
         data, status = ops.read(name)
-        if validate_record(name, data, status):
+        if validate_record(name, data, status):  # (vanished meanwhile: refused, retried later)
             return Classification("refused", detail=f"record {name} can't be read ({status})")
         for entry in data.get("generated") or []:
             if (entry.get("path") and same_path(entry["path"], ident.dos_path)

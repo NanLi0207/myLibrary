@@ -410,15 +410,37 @@ def _keep_damaged(path: Path) -> Path | None:
     return copy
 
 
-def peek_json(path: Path) -> tuple[object, str]:
+def _unique_keys(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("a key appears twice")
+    return dict(pairs)
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} isn't JSON")
+
+
+def strict_loads(text: str):
+    """json.loads for authoritative evidence (transaction records, the verdict map, the
+    tombstone file): a key repeated in any object (json.loads would silently keep the last)
+    and NaN/Infinity/-Infinity raise ValueError, as any other malformed JSON does. Decoding
+    only: what the value must contain is the caller's check."""
+    return json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+
+
+def peek_json(path: Path, *, strict: bool = False) -> tuple[object, str]:
     """(data, "ok"), (None, "missing") or (None, "damaged"): a strictly read-only look at a JSON
     file, for answers that must change nothing (M7: following a reference link). Unlike
     load_json it never keeps a copy of a damaged file and never falls back to `.bak`: the
-    caller decides what to read next. An OSError (the file can't be read at all) is raised."""
+    caller decides what to read next. An OSError (the file can't be read at all) is raised.
+    `strict` (transaction evidence, B46 T3): a key repeated in an object (json.loads would
+    silently keep the last) or NaN/Infinity is damage too."""
     path = Path(path)
     if not exists(path):
         return None, "missing"
     try:
+        if strict:
+            return strict_loads(read_text(path)), "ok"
         return _parse(path), "ok"
     except ValueError, UnicodeDecodeError:
         return None, "damaged"

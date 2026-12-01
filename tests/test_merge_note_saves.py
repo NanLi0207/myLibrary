@@ -683,7 +683,7 @@ def test_a_tombstone_that_cant_be_written_leaves_the_document_open(pair, monkeyp
     def no_tombstone(*args, **kwargs):
         raise OSError("disk full (made by the test)")
 
-    monkeypatch.setattr(catalog, "retire", no_tombstone)
+    monkeypatch.setattr(catalog, "retire_exact", no_tombstone)  # (T3's tombstone write)
     with pytest.raises(OSError):
         if lifecycle == "merge":
             full_lifecycle(dropped["id"], kept["id"])
@@ -710,7 +710,7 @@ def test_a_retirement_failing_before_any_change_reopens_the_document(pair, monke
                 add_book.merge_into(dropped["id"], kept["id"])
         else:  # (merged: then its removal fails while finding its folders)
             add_book.merge_into(dropped["id"], kept["id"])
-            m.setattr(add_book, "notes_dir_of", broken)
+            m.setattr(add_book.document_removal, "candidates", broken)  # (its folders)
             with pytest.raises(OSError):
                 add_book.remove_book(dropped["id"], dry_run=False, yes=True, merged_into=kept["id"])
     assert dropped["id"] in catalog.load(root / "catalog.csv")
@@ -718,24 +718,45 @@ def test_a_retirement_failing_before_any_change_reopens_the_document(pair, monke
     assert a_save_works(root, dropped)
 
 
-def fail_catalog_removal(monkeypatch):
-    def cant(*args, **kwargs):
-        raise OSError("catalog.csv is locked (made by the test)")
+def refuse_the_notes_move(monkeypatch):
+    """B46 T3: the notes folder's move (after the PDF's) is definitely refused, before the
+    commit boundary, so the removal rolls back with durable announcements."""
+    import fsguard
 
-    monkeypatch.setattr(catalog, "remove", cant)
+    real = fsguard.rename_by_handle
+    state = {"refused": False}
+
+    def rename(src, leaf, name):
+        if src.kind == "dir" and not state["refused"]:
+            state["refused"] = True
+            raise fsguard.FsRefused("busy", "in use (made by the test)")
+        return real(src, leaf, name)
+
+    monkeypatch.setattr(fsguard, "rename_by_handle", rename)
+
+
+def with_a_pdf(dropped) -> Path:
+    pdf = add_book.library_pdf(dropped)
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"%PDF-1.4 made by the test")
+    return pdf
 
 
 @pytest.mark.parametrize("lifecycle", ["merge", "removal"])
 def test_a_removal_undone_completely_reopens_the_document(pair, monkeypatch, lifecycle):
+    """The PDF was archived, then the notes folder's move was refused: everything moved goes
+    back (verified), the tombstone is taken back, and the document takes writes again."""
     root, kept, dropped = pair
+    pdf = with_a_pdf(dropped)
     before = note_of(root, dropped).read_bytes()
-    fail_catalog_removal(monkeypatch)
+    refuse_the_notes_move(monkeypatch)
     with pytest.raises(OSError):
         if lifecycle == "merge":
             full_lifecycle(dropped["id"], kept["id"])
         else:
             add_book.remove_book(dropped["id"], dry_run=False, yes=True)
-    assert note_of(root, dropped).read_bytes() == before  # (moved back)
+    assert note_of(root, dropped).read_bytes() == before  # (never moved)
+    assert pdf.read_bytes() == b"%PDF-1.4 made by the test"  # (moved back)
     assert catalog.resolve(root / "catalog.csv", dropped["id"])["status"] == "live"
     assert not notes_store.is_retiring(dropped["id"])
     assert a_save_works(root, dropped)
@@ -743,29 +764,27 @@ def test_a_removal_undone_completely_reopens_the_document(pair, monkeypatch, lif
 
 @pytest.mark.parametrize("what_fails", ["moving back", "taking the tombstone back"])
 def test_a_removal_left_half_done_stays_closed(pair, monkeypatch, what_fails):
-    """The removal fails and its undoing fails too: the document is left half moved (its PDF
-    still in archive/, or its tombstone still there), its notes folder back in place. It must
-    not take writes again until that is put right."""
+    """The removal fails and its undoing fails too: the PDF's place is taken by another file
+    while the rollback runs (so the archived PDF can't go back, B46 T3: never overwritten), or
+    the tombstone can't be taken back. The notes folder is in place. The document must not take
+    writes again until that is put right."""
+    import fsguard
+
     root, kept, dropped = pair
-    pdf = add_book.library_pdf(dropped)
-    pdf.parent.mkdir(parents=True, exist_ok=True)
-    pdf.write_bytes(b"%PDF-1.4 made by the test")
-    fail_catalog_removal(monkeypatch)
+    pdf = with_a_pdf(dropped)
+    refuse_the_notes_move(monkeypatch)
     if what_fails == "moving back":
-        real = Path.rename
 
-        def rename(self, target):  # (only the PDF can't go back)
-            if "archive" in Path(self).parts and Path(self).suffix == ".pdf":
-                raise OSError("in use (made by the test)")
-            return real(self, target)
+        def take_the_slot(rec):
+            pdf.write_bytes(b"another file (made by the test)")
 
-        monkeypatch.setattr(Path, "rename", rename)
+        monkeypatch.setitem(fsguard.HOOKS, "t3:before_publish:ROLLING_BACK", take_the_slot)
     else:
 
         def no_unretire(*args, **kwargs):
             raise OSError("disk full (made by the test)")
 
-        monkeypatch.setattr(catalog, "unretire", no_unretire)
+        monkeypatch.setattr(catalog, "unretire_exact", no_unretire)  # (T3's rollback)
     with pytest.raises(OSError):
         add_book.remove_book(dropped["id"], dry_run=False, yes=True)
     note = note_of(root, dropped)
@@ -778,6 +797,8 @@ def test_a_removal_left_half_done_stays_closed(pair, monkeypatch, what_fails):
         notes_store.save_asset(root, dropped, a_picture())
     assert note.read_bytes() == before
     assert not (root / dropped["notes"] / "assets").exists()
+    if what_fails == "moving back":  # the other file was never overwritten
+        assert pdf.read_bytes() == b"another file (made by the test)"
 
 
 # --- Codex S1a re-review: a write names its own document (finding 3), over HTTP ---------------

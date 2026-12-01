@@ -5,6 +5,7 @@ Temporary libraries and invented documents only.
 """
 
 import io
+import os
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import add_book
 import catalog
 import library_jobs
+import notes_store
 import ocr_pdf
 import pytest
 from book_meta import Meta
@@ -343,21 +345,64 @@ def test_an_interrupted_replacement_puts_the_library_pdf_back(library, monkeypat
     assert not list((library / "archive" / "books").glob("*"))
 
 
-def test_an_interrupted_removal_moves_everything_back(library, monkeypatch):
+def test_a_removal_failing_before_its_commit_boundary_moves_everything_back(library, monkeypatch):
+    """B46 T3: the notes folder's move is refused after the PDF's: the PDF goes back (verified,
+    by its own handle), the tombstone is taken back, the entry stays."""
+    import document_removal
+    import fsguard
+
     pdf = registered(library, "doe-2015-x", text_pdf())
     doc = id_of(library / "catalog.csv", "doe-2015-x")
+    real = fsguard.rename_by_handle
 
-    def fail(*args):
-        raise OSError("disk full")
+    def rename(src, leaf, name):
+        if src.kind == "dir":
+            raise fsguard.FsRefused("busy", "disk busy (made by the test)")
+        return real(src, leaf, name)
 
-    monkeypatch.setattr(catalog, "remove", fail)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(fsguard, "rename_by_handle", rename)
+    with pytest.raises(document_removal.RemovalRefused):
         add_book.remove_book(doc, dry_run=False, yes=True)
     assert pdf.exists() and (library / "notes" / "doe-2015-x" / "README.md").exists()
     assert doc in catalog.load(library / "catalog.csv")
     # and its tombstone was taken back: the document is in the library, not retired
     assert catalog.resolve(library / "catalog.csv", doc)["status"] == "live"
     assert catalog.check(library / "catalog.csv") == []
+    assert not (library / "archive" / "books" / pdf.name).exists()
+
+
+def test_a_removal_interrupted_after_its_commit_boundary_is_finished_at_the_next_start(
+    library, monkeypatch
+):
+    """B46 T3 (rev. 7, the commit boundary): catalog.remove fails after CATALOG_REMOVING is
+    durable. Nothing is rolled back (the row may be gone); the removal stops, its record is
+    kept, and the next start (recover_operations) finishes it from verified evidence."""
+    import document_removal
+
+    pdf = registered(library, "doe-2015-x", text_pdf())
+    doc = id_of(library / "catalog.csv", "doe-2015-x")
+    real = catalog.remove_verified  # (T3's row removal)
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(catalog, "remove_verified", fail)
+    with pytest.raises(document_removal.RemovalIncomplete):
+        add_book.remove_book(doc, dry_run=False, yes=True)
+    assert not pdf.exists() and (library / "archive" / "books" / pdf.name).exists()
+    assert doc in catalog.load(library / "catalog.csv")  # (the row's removal failed)
+    assert catalog.resolve(library / "catalog.csv", doc)["status"] == "live"
+    assert notes_store.is_retiring(doc)
+    ops = library / ".myLibrary" / "operations"
+    assert [n for n in os.listdir(ops) if n.startswith("remove-")]
+    monkeypatch.setattr(catalog, "remove_verified", real)
+    done = add_book.recover_operations()
+    assert any("finished" in line for line in done), done
+    assert doc not in catalog.load(library / "catalog.csv")
+    assert catalog.resolve(library / "catalog.csv", doc)["status"] == "removed"
+    assert not [n for n in os.listdir(ops) if n.startswith("remove-")]
+    assert add_book.recover_operations() == []  # (a second start: nothing to do)
+    notes_store.end_retiring(doc)
 
 
 def test_an_interrupted_ocr_swap_keeps_the_book(library, monkeypatch):

@@ -70,16 +70,43 @@ class Catalog:
     def has(self, doc_id: str) -> bool:
         return doc_id in self.load()["rows"]
 
+    def binds(self, data: dict, root=None) -> bool:
+        """The record's candidates are its recorded document's (the synthetic layout; `root`
+        is unused: the synthetic fixture has no archive-leaf binding of its own)."""
+        rels = places(data["catalog"]["row"])
+        keys = [it["key"] for it in data["items"]] + [a["key"] for a in data["absent"]]
+        return (
+            sorted(keys) == sorted(rels)
+            and all([*it["home_parts"], it["name"]] == rels[it["key"]] for it in data["items"])
+            and all(a["rel"] == rels[a["key"]] for a in data["absent"])
+        )
+
 
 ITEMS = (("pdf", "file", ["books"]), ("notes", "dir", ["notes"]),
          ("examples", "dir", ["examples"]))  # fmt: skip
 
 
-def item_paths(library: Path, row: dict) -> list[tuple[str, str, list[str], Path]]:
+def places(row: dict) -> dict[str, list[str]]:
+    """Each candidate's place relative to the library (the synthetic layout)."""
     slug = row["slug"]
-    where = {"pdf": library / row["file"], "notes": library / "notes" / slug,
-             "examples": library / "examples" / slug}  # fmt: skip
+    return {"pdf": row["file"].split("/"), "notes": ["notes", slug], "examples": ["examples", slug]}
+
+
+def item_paths(library: Path, row: dict) -> list[tuple[str, str, list[str], Path]]:
+    where = {k: library.joinpath(*rel) for k, rel in places(row).items()}
     return [(k, kind, parts, where[k]) for k, kind, parts in ITEMS if where[k].exists()]
+
+
+def absent_paths(library: Path, row: dict) -> list[dict]:
+    """The candidates that aren't there, as a record accounts for them (every remove- record
+    accounts for the complete candidate set, as production T3's)."""
+    out = []
+    for key, kind, _parts in ITEMS:
+        rel = places(row)[key]
+        if not library.joinpath(*rel).exists():
+            out.append({"key": key, "kind": kind, "rel": rel,
+                        "source": fg.shown(str(library.joinpath(*rel)))})  # fmt: skip
+    return out
 
 
 @dataclass
@@ -148,6 +175,7 @@ def _remove_locked(sess, cat, doc_id, row, pre, event, into) -> TxnResult:
             "format": fg.FORMAT, "op": op, "kind": "remove", "doc_id": doc_id,
             "state": "INTENT", "event": event, "into": into,
             "catalog": {"row": now, "row_sha256": digest(now)},
+            "absent": absent_paths(library, now),
             "items": [{"key": key, "kind": kind, "parts": parts,
                        "source": fg.shown(src.identity.dos_path),
                        "home_parts": list(sess.binding_of(src).home_parts), "name": src.name,
@@ -166,12 +194,12 @@ def _remove_locked(sess, cat, doc_id, row, pre, event, into) -> TxnResult:
         with fg.live_gap(ops) as gap:
             rec.gap = gap
             result = _remove_in_gap(sess, cat, rec, sources)
+            if result.outcome in ("committed", "rolled-back"):
+                try:  # (retirement inside the LIVE_GAP session)
+                    fg.retire_if_clean(ops, name, gap)
+                except OSError:
+                    pass
             rec.gap = None
-        if result.outcome in ("committed", "rolled-back"):
-            try:
-                fg.retire_if_clean(ops, name)
-            except OSError:
-                pass
         result.record = name
         return result
     finally:
