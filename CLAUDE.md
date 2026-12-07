@@ -105,8 +105,7 @@ library's folders).
 - B46 (Phase 0 accepted: `0b21d95`, CI run 46421197521): `scripts/fsguard.py` and
   `scripts/safe_move.py` are the shared filesystem-safety foundation (contract v10, frozen in
   `.cache/m7.1-evidence/approved/`). Phase 1 batch 1 (done and accepted: `b734c1e`, CI run
-  46660559622 attempt 2; audit trail in `.cache/m7.1-evidence/b46-phase1/batch1/`; next:
-  Batch 2 planning, owner-authorized only): `move_to_archive`, `remove_book` (T3,
+  46660559622 attempt 2; audit trail in `.cache/m7.1-evidence/b46-phase1/batch1/`): `move_to_archive`, `remove_book` (T3,
   `scripts/document_removal.py`) and `recover_operations` go through them;
   T1/T2 and PDF-route/backup admission follow. Archive moves, installs, rollbacks and operation
   records go through them; never add a pathname rename, copy-and-delete or overwrite fallback.
@@ -131,7 +130,10 @@ library's folders).
   attempt's approved output, issued only by the hold that created the attempt folder and
   valid only while that hold is kept, consumed by that record's install to its destination;
   admission, pin and consumption are one transition under `OwnedDir.lock`, a leaf lock).
-  Phase 1 batch 2 (implemented locally, awaiting Codex review; not committed): the T1/T2
+  Phase 1 batch 2 (accepted as a dormant implementation: `f3cc0a4`, CI run 47814198220
+  attempt 1, all six original High findings closed in five review rounds, the required
+  native CI passed without mandatory skips; next: Batch 3 planning, owner-authorized only;
+  activation needs A1–A14 and a separate approval; power-loss durability unverified): the T1/T2
   replacement transaction `scripts/pdf_replacement.py` (+ `pdf_correspondence.py`) is
   **dormant until Batch 3**: no production caller (static test), its recovery resolver
   registered only by tests; production start-up keeps replacement records (`place-` with
