@@ -110,6 +110,28 @@ def add_text_layer(src: Path, dst: Path, progress=None) -> None:
         writer.write(f)
 
 
+def text_layer_bytes(data: bytes, cache_key: Path, progress=None) -> bytes:
+    """B46 Batch 2 (dormant until Batch 3; no production caller): add_text_layer's actual
+    construction (the same writer, overlay, merge and compression) from the snapshot's bytes
+    held in memory, never a file opened by name, for the replacement transaction's staging.
+    `cache_key` is the PDF whose name and size key the OCR page cache (the live PDF, as
+    today's snapshot shares its name and size)."""
+    import pypdfium2 as pdfium
+
+    writer = PdfWriter(clone_from=io.BytesIO(data))  # keeps bookmarks and metadata
+    document = pdfium.PdfDocument(data)
+    try:
+        skipped = _ocr_pages(cache_key, writer, document, progress)
+    finally:
+        document.close()
+    if skipped:
+        print(f"  ! {skipped} rotated pages were left without text")
+    writer.compress_identical_objects()
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
 def _ocr_pages(src: Path, writer: PdfWriter, document, progress) -> int:
     """Add the OCR text to each of `writer`'s pages; the number of (rotated) pages skipped."""
     total, started, skipped = len(writer.pages), time.time(), 0

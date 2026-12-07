@@ -131,9 +131,17 @@ def mark_archive_owner(held: bool) -> None:
 
 
 def holds_upper_locks() -> bool:
-    """Whether this thread holds LIVE_GAP or PRESERVATION_MAP (for any library)."""
+    """Whether this thread holds LIVE_GAP, PRESERVATION_MAP or the catalog-binding lock (for
+    any library): every lower-order lock is then refused."""
     me = threading.get_ident()
-    return me in _gap_owner.values() or me in _map_owner.values()
+    return me in _gap_owner.values() or me in _map_owner.values() or holds_binding_lock()
+
+
+def holds_binding_lock() -> bool:
+    """Whether this thread holds a catalog-binding lock (B46 Batch 2, R-3: the leaf after
+    LIVE_GAP and PRESERVATION_MAP; only safe_io's process-local file locks come after it)."""
+    me = threading.get_ident()
+    return any(owner[0] == me for owner in _binding_owner.values())
 
 
 def holds_archive_lock() -> bool:
@@ -175,8 +183,12 @@ def shown(final: str) -> str:
     return final[4:] if final.startswith("\\\\?\\") else final
 
 
-def join(final: str, name: str) -> str:
-    return final.rstrip("\\") + "\\" + name
+def join(final: str, *names: str) -> str:
+    """`final` with each name appended (B46 Batch 2: several names; two-argument calls
+    unchanged)."""
+    for name in names:
+        final = final.rstrip("\\") + "\\" + name
+    return final
 
 
 def same_path(a: str, b: str) -> bool:
@@ -359,6 +371,163 @@ class HeldDir:
     def close(self) -> None:
         handle, self.handle = getattr(self, "handle", None), None
         _close(handle)
+
+    @classmethod
+    def adopt(cls, handle, *, parent: HeldDir, name: str) -> HeldDir:
+        """B46 Batch 2 (C4.3): hold a folder through the handle that created it
+        (platform_services.create_dir_handle without DELETE access), verified exactly as an
+        opened child: a plain folder, the expected child of `parent`, on its volume. No second
+        open is made; on any failure the handle is closed."""
+        self = cls.__new__(cls)
+        self.follow, self.handle = False, handle
+        try:
+            self.identity = identity(handle)
+            _check_child(self.identity, parent, name)
+        except ps.NativeError as e:
+            self.close()
+            raise FsRefused("identity-unverifiable", f"{name}: {e}") from None
+        except BaseException:
+            self.close()
+            raise
+        self.final = self.identity.dos_path
+        return self
+
+
+def _check_child(ident: Identity, parent: HeldDir, name: str) -> None:
+    if ident.reparse or not ident.is_dir:
+        raise FsRefused("unsafe-destination", f"{name} isn't a plain folder")
+    if not same_path(ident.dos_path, join(parent.final, name)):
+        raise FsRefused("unsafe-destination", f"{name} isn't where it was created")
+    if ident.vol64 != parent.identity.vol64:
+        raise FsRefused("cross-volume", f"{name} is on another volume than its parent")
+
+
+class OwnedDir:
+    """B46 Batch 2 (C4.4): a folder this process created, held from creation to cleanup by the
+    DELETE-capable handle that created it (platform_services.create_dir_handle): nobody else
+    can rename or delete it while held; it is deleted only through this handle, once empty.
+    No other open of it is made while it is owned (N3: a P3 reopen would conflict)."""
+
+    def __init__(self, handle, ident: Identity, parent_final: str, name: str):
+        self.handle, self.identity, self.name = handle, ident, name
+        self.final = ident.dos_path
+        self.parent_final = parent_final
+        self.authority = None  # safe_move.StagedAuthority: at most one per attempt, ever
+        self.pinned = False  # (held through an authorized placement: can't be released then)
+        # Review Round 4: the one lock of this ownership. It guards the handle, `pinned` and
+        # every state change of the authority that depends on it (safe_move.StagedAuthority),
+        # so admission + pin + consumption and close/take are each one atomic transition.
+        # A leaf lock: nothing else is acquired while it is held, and it is never held across
+        # a publication, a callback or a placement (the pin keeps the ownership instead).
+        # Re-entrant: close() revokes the authority, whose revoke() takes it too.
+        self.lock = threading.RLock()
+        self.created = False  # True only for the hold that created the folder (create())
+
+    @classmethod
+    def create(cls, parent: HeldDir, name: str) -> OwnedDir:
+        check_part(name)
+        parent.revalidate()
+        try:
+            h = ps.create_dir_handle(parent.handle, name, delete_access=True)
+        except ps.DirCreateRefused as e:
+            reason = "exists" if e.status == ps.STATUS_OBJECT_NAME_COLLISION else "refused"
+            raise FsRefused(reason, f"{name}: {e}") from None
+        try:
+            ident = identity(h)
+            _check_child(ident, parent, name)
+        except BaseException as e:
+            # ours (FILE_CREATED) but not where expected: removed through its own handle
+            states = cleanup_through_handle(h, "")
+            detail = getattr(e, "detail", str(e))
+            raise FsRefused("unsafe-destination", f"{name}: {detail}; removed: {states}") from None
+        owned = cls(h, ident, parent.final, name)
+        owned.created = True
+        return owned
+
+    @classmethod
+    def reopen(cls, parent: HeldDir, name: str, recorded: dict) -> OwnedDir | None:
+        """C4.6: after a restart, one DELETE-capable hold of the recorded folder, verified
+        (recorded identity, plain, expected child). None if nothing is there; FsRefused if
+        something else is."""
+        check_part(name)
+        path = join(parent.final, name)
+        access = ps.FILE_LIST_DIRECTORY | ps.FILE_READ_ATTRIBUTES | ps.DELETE | ps.SYNCHRONIZE
+        try:
+            h = _open(path, access, ps.SHARE_READ | ps.SHARE_WRITE, ps.OPEN_EXISTING,
+                      ps.FLAG_BACKUP_SEMANTICS | ps.FLAG_OPEN_REPARSE_POINT)  # fmt: skip
+        except ps.NativeError as e:
+            if _not_found(e):
+                return None
+            raise FsRefused("busy" if _busy(e) else "identity-unverifiable", str(e)) from None
+        try:
+            ident = identity(h)
+            _check_child(ident, parent, name)
+            if not ident.matches(recorded):
+                raise FsRefused("changed", f"{name} isn't the recorded folder")
+        except BaseException:
+            _close(h)
+            raise
+        return cls(h, ident, parent.final, name)
+
+    @classmethod
+    def inspect(cls, parent: HeldDir, name: str, recorded: dict) -> tuple[str, OwnedDir | None]:
+        """Implementation Review Round 2 H1: reopen() with a typed answer, so that a folder
+        that can't be inspected is never taken for another one:
+        - ("expected", owned): the recorded folder, held as reopen() holds it;
+        - ("absent", None): nothing at the name (verified "not found");
+        - ("different", None): an object whose identity was read and isn't the recorded one;
+        - ("busy", None): a sharing refusal, and nothing shows a different object there;
+        - ("unverifiable", None): identity or containment couldn't be established.
+        Only "different" is evidence of reoccupation."""
+        try:
+            owned = cls.reopen(parent, name, recorded)
+            return ("absent", None) if owned is None else ("expected", owned)
+        except FsRefused as e:
+            refused = e
+        except ps.NativeError:  # (identity() inside reopen: its handle is already closed)
+            return "unverifiable", None
+        if refused.reason == "changed":  # identity read through the handle: not the recorded
+            return "different", None
+        # Busy or unverifiable: the identity alone, through an attribute-only open (no data or
+        # delete access, so no sharing conflict); a different object there is still evidence
+        try:
+            h = _open(join(parent.final, name), ps.FILE_READ_ATTRIBUTES, 7, ps.OPEN_EXISTING,
+                      ps.FLAG_BACKUP_SEMANTICS | ps.FLAG_OPEN_REPARSE_POINT)  # fmt: skip
+        except ps.NativeError as e:
+            if _not_found(e):
+                return "unverifiable", None  # (gone between two looks: inspected again later)
+            return ("busy" if refused.reason == "busy" else "unverifiable"), None
+        try:
+            ident = identity(h)
+        except ps.NativeError:
+            return "unverifiable", None
+        finally:
+            _close(h)
+        if not ident.matches(recorded):
+            return "different", None
+        return ("busy" if refused.reason == "busy" else "unverifiable"), None
+
+    def _release(self) -> None:
+        """The ownership ends: refused while an authorized placement depends on it; an
+        unconsumed staged authority that depends on it ends first (Review Round 3 High 2)."""
+        if self.pinned:
+            raise FsRefused("busy", f"{self.name} is held for a placement in progress")
+        if self.authority is not None:
+            self.authority.revoke()
+
+    def take(self):
+        """Transfer the handle to a consumer (cleanup_through_handle closes it): this object
+        forgets it first, so nothing closes it twice or uses it afterwards."""
+        with self.lock:
+            self._release()
+            handle, self.handle = self.handle, None
+        return handle
+
+    def close(self) -> None:
+        with self.lock:
+            self._release()
+            handle, self.handle = self.handle, None
+            _close(handle)
 
 
 @dataclass
@@ -1057,6 +1226,8 @@ def live_gap(ops: Operations, timeout: float | None = None):
         raise ReentrantGap("this thread already owns LIVE_GAP")
     if threading.get_ident() in _map_owner.values():
         raise LockOrderViolation("LIVE_GAP comes before PRESERVATION_MAP, never after it")
+    if holds_binding_lock():
+        raise LockOrderViolation("LIVE_GAP comes before the catalog-binding lock, never after")
     deadline = time.monotonic() + (GAP_WAIT if timeout is None else timeout)
     lock = _gap_lock(ops.key)
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
@@ -1100,6 +1271,8 @@ def preservation_map(ops: Operations, timeout: float | None = None):
     .myLibrary/preserved-originals.json (B47). Not reentrant."""
     if _map_owner.get(ops.key) == threading.get_ident():
         raise ReentrantLock("this thread already holds PRESERVATION_MAP")
+    if holds_binding_lock():
+        raise LockOrderViolation("PRESERVATION_MAP comes before the catalog-binding lock")
     deadline = time.monotonic() + (GAP_WAIT if timeout is None else timeout)
     with _registry_lock:
         lock = _map_locks.setdefault(ops.key, threading.Lock())
@@ -1124,6 +1297,94 @@ def preservation_map(ops: Operations, timeout: float | None = None):
                 _close(handle)
             finally:
                 lock.release()
+
+
+_binding_locks: dict[str, threading.Lock] = {}
+_binding_owner: dict[str, list] = {}  # library key -> [thread id, depth, handle]
+BINDING_LOCK_NAME = "catalog-binding.lock"
+
+
+def _open_binding_lock(ops: Operations):
+    """The library's catalog-binding lock file, opened through the held `.myLibrary` folder
+    (created if missing) and verified: a plain file with one link at exactly that place. The
+    handle denies DELETE sharing, so the file can't be unlinked or replaced while held."""
+    meta = ops.chain.held[-2]  # (root, .myLibrary, operations)
+    meta.revalidate()
+    path = join(meta.final, BINDING_LOCK_NAME)
+    try:
+        h = _open(path, ps.GENERIC_READ | ps.GENERIC_WRITE, ps.SHARE_READ | ps.SHARE_WRITE,
+                  ps.OPEN_ALWAYS, ps.FLAG_OPEN_REPARSE_POINT)  # fmt: skip
+    except ps.NativeError as e:  # (a folder or junction at the name, or in use)
+        reason = "busy" if _busy(e) else "unsafe-destination"
+        detail = f"{BINDING_LOCK_NAME} can't be opened as a lock file: {e}"
+        raise FsRefused(reason, detail) from None
+    try:
+        ident = identity(h)
+        if (ident.reparse or ident.is_dir or ident.links != 1
+                or not same_path(ident.dos_path, path)):  # fmt: skip
+            raise FsRefused("unsafe-destination", f"{BINDING_LOCK_NAME} isn't a plain file here")
+    except ps.NativeError as e:
+        _close(h)
+        raise FsRefused("identity-unverifiable", f"{BINDING_LOCK_NAME}: {e}") from None
+    except BaseException:
+        _close(h)
+        raise
+    return h
+
+
+@contextmanager
+def binding_lock(ops: Operations, timeout: float | None = None):
+    """R-3 (B46 Batch 2): the cross-process catalog-binding lock of one library, the leaf after
+    LIVE_GAP (and PRESERVATION_MAP): an in-process lock, then the OS byte-range lock on
+    `.myLibrary/catalog-binding.lock` (outside operations/), released by the OS at process
+    death. Every alias of a library reaches the same lock (the key and the file come from the
+    held folders' final paths). Reentrant for the owning thread on the same library (one OS
+    acquisition, for the outermost scope); one bounded budget covers both waits. While it is
+    held, no other lock of the global order may be taken (holds_upper_locks).
+
+    Batch 2: used only by the dormant replacement transaction, its recovery and tests; the
+    production catalog writers don't take it yet (gate A11), so it gives no production
+    exclusion."""
+    me = threading.get_ident()
+    own = _binding_owner.get(ops.key)
+    if own is not None and own[0] == me:
+        own[1] += 1
+        try:
+            yield
+        finally:
+            own[1] -= 1
+        return
+    if holds_binding_lock():
+        raise LockOrderViolation("one catalog-binding lock at a time")
+    deadline = time.monotonic() + (GAP_WAIT if timeout is None else timeout)
+    with _registry_lock:
+        lock = _binding_locks.setdefault(ops.key, threading.Lock())
+    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise GapTimeout("the catalog-binding lock is held by another thread")
+    handle, locked = None, False
+    api = _api()
+    try:
+        handle = _open_binding_lock(ops)
+        locked = _poll_lock(api, handle, deadline)
+        if not locked:
+            raise GapTimeout("the catalog-binding lock is held by another process")
+        BINDING_ACQUISITIONS["count"] += 1
+        _binding_owner[ops.key] = [me, 1, handle]
+        yield
+    finally:
+        _binding_owner.pop(ops.key, None)
+        try:
+            if locked:
+                api.unlock(handle)
+        finally:
+            try:
+                if handle is not None:
+                    _close(handle)
+            finally:
+                lock.release()
+
+
+BINDING_ACQUISITIONS = {"count": 0}
 
 
 def durable_record(ops: Operations, name: str, data: dict | bytes) -> None:
@@ -1165,10 +1426,16 @@ class RecordCtl:
         return None
 
     def plan_generated(self, names) -> None:
+        # (B46 Batch 2: a replacement transaction's item owns its guards; other records,
+        # standalone placements and T3 items included, are written exactly as before)
+        role = self.slot.get("role") if self.slot is not self.data else None
         for n in names:
             if self.generated_entry(n) is None:
-                self.data["generated"].append({"name": n, "kind": "guard", "path": None,
-                                               "identity": None, "state": "planned"})  # fmt: skip
+                entry = {"name": n, "kind": "guard", "path": None, "identity": None,
+                         "state": "planned"}  # fmt: skip
+                if role is not None:
+                    entry["owner"] = {"role": role, "ordinal": self.slot["ordinal"]}
+                self.data["generated"].append(entry)
 
     def add_effect(self, effect: Effect) -> None:
         self._effects.append(effect)
@@ -1638,6 +1905,523 @@ def _check_remove(data: dict) -> str:
     return ""
 
 
+# --- B46 Batch 2: the T1/T2 replacement transaction's records (addendum rev. 3, Round 4) ----------
+# Structural validation is live (a replacement record found in production is recognised, kept
+# and reported; it never reaches the standalone resolver). Everything that acts on these
+# records (pdf_replacement.py) is dormant in Batch 2.
+
+REPLACE_STATES = {"INTENT", "INSTALLING", "INSTALLED", "ROLLING_BACK", "SETTLING", "COMMITTED",
+                  "ROLLED_BACK", "REFUSED_UNMOVED", "UNRESOLVED"}  # fmt: skip
+REPLACE_TERMINAL = {"COMMITTED", "ROLLED_BACK", "REFUSED_UNMOVED"}
+REPLACE_PURPOSES = {"ocr", "bookmarks", "t1"}
+PDF_FOLDERS = ("books", "papers", "theses")
+MAX_ROLLBACKS = 3
+# ("missing_unexplained": gone while no authorization was durable: never accounted for, the
+# record stays unresolved; Implementation Review Round 1, H1)
+CLEANUP_STATES = {"planned", "authorized", "uncertain", "parent_changed", "removed_verified",
+                  "missing_unexplained",
+                  "released_reoccupied", "absent_after_authorization",
+                  "reoccupied_after_authorization", "kept_unverified", "installed"}  # fmt: skip
+CLEANUP_FINAL = {"removed_verified", "released_reoccupied", "absent_after_authorization",
+                 "reoccupied_after_authorization", "installed"}  # fmt: skip
+CLEANUP_FINAL_AUX = CLEANUP_FINAL | {"kept_unverified"}  # (the snapshot and the folder only)
+_REPLACE_KEYS = {"format", "op", "kind", "transaction", "purpose", "state", "scope", "live_slot",
+                 "original", "replacement", "archive", "items", "reconcile", "cleanup",
+                 "generated", "effects", "history"}  # fmt: skip
+_REPLACE_OPTIONAL = {"doc_id", "source_fingerprint", "live", "outcome", "phase", "unresolved"}
+_ITEM_DONE = {"REFUSED_UNMOVED", "RETURNED_VERIFIED"}
+
+
+def is_replacement(data) -> bool:
+    return isinstance(data, dict) and "transaction" in data
+
+
+def archive_name_sequence(purpose: str, live_name: str, stamp) -> list[str]:
+    """The purpose's archive names for the live PDF, in order (C: purpose grammar)."""
+    stem, suffix = os.path.splitext(live_name)
+    if purpose == "ocr":
+        return [live_name, f"{stem}-scan-{stamp}{suffix}"] + [
+            f"{stem}-scan-{stamp}-{n}{suffix}" for n in range(3, 1000)]  # fmt: skip
+    if purpose == "bookmarks":
+        first = f"{stem}-before-bookmarks{suffix}"
+        return [first] + [f"{stem}-before-bookmarks-{n}{suffix}" for n in range(2, 1000)]
+    return [live_name] + [f"{stem}-{n}{suffix}" for n in range(2, 1000)]
+
+
+def _abs_str(value) -> bool:
+    return isinstance(value, str) and os.path.isabs(value)
+
+
+def _object_evidence(d) -> bool:
+    return (isinstance(d, dict) and valid_identity(d.get("identity"))
+            and isinstance(d.get("size"), int) and d["size"] >= 0
+            and _is(d.get("sha256"), _HEX64) and _is(d.get("evidence"), _HEX64))  # fmt: skip
+
+
+def _items_of(data, role: str) -> list[dict]:
+    return [it for it in data["items"] if it.get("role") == role]
+
+
+def _attempt_names(item) -> list[str]:
+    return [a["name"] for a in item["destination"]["attempts"]]
+
+
+def _subsequence(names: list[str], allowed: list[str]) -> bool:
+    last = -1
+    for n in names:
+        if n not in allowed or allowed.index(n) <= last:
+            return False
+        last = allowed.index(n)
+    return True
+
+
+def check_replacement(parsed: RecordName, data: dict) -> str:
+    """Empty if a replacement record is structurally valid for its state (no filesystem probe);
+    otherwise why not (it then fails closed like damage, operations-damaged). Total: strict
+    JSON doesn't make a schema, so any value of the wrong type anywhere is damage, never an
+    exception. The checks are pure (no I/O, no locks), so a TypeError, KeyError, IndexError,
+    AttributeError or ValueError raised inside them can only come from the record's shape."""
+    if not isinstance(data, dict):
+        return "malformed record (not an object)"
+    try:
+        return _check_replacement(parsed, data)
+    except (TypeError, KeyError, IndexError, AttributeError, ValueError) as e:
+        return f"malformed record ({type(e).__name__})"
+
+
+def _check_replacement(parsed: RecordName, data: dict) -> str:
+    if data.get("transaction") != "replace":
+        return "unknown transaction"
+    keys = set(data)
+    if not _REPLACE_KEYS <= keys or keys - _REPLACE_KEYS - _REPLACE_OPTIONAL:
+        return "replacement keys"
+    if data.get("format") != FORMAT or data.get("kind") != "place":
+        return "unknown format"
+    if not _is(data.get("op"), _HEX32) or (parsed.op and data["op"] != parsed.op):
+        return "op differs from name"
+    purpose, state = data.get("purpose"), data.get("state")
+    if not isinstance(purpose, str) or not isinstance(state, str):
+        return "purpose or state isn't a string"
+    if purpose not in REPLACE_PURPOSES or not _state_in(state, REPLACE_STATES):
+        return "unknown purpose or state"
+    scope = data.get("scope")
+    if not isinstance(scope, dict):
+        return "malformed scope"
+    if scope.get("kind") == "document":
+        if not (set(scope) == {"kind", "doc_id", "row_file"} and parsed.doc_id
+                and scope["doc_id"] == parsed.doc_id == data.get("doc_id")
+                and isinstance(scope["row_file"], str)):  # fmt: skip
+            return "document scope differs from name"
+    elif scope.get("kind") == "slot":
+        if parsed.doc_id or "doc_id" in data or purpose == "t1" or set(scope) != {
+                "kind", "folder", "name"}:  # fmt: skip
+            return "slot scope"
+    else:
+        return "unknown scope"
+    slot = data.get("live_slot")
+    if not (isinstance(slot, dict) and set(slot) == {"folder", "name", "path"}
+            and slot["folder"] in PDF_FOLDERS and isinstance(slot["name"], str)
+            and slot["name"].lower().endswith(".pdf") and _abs_str(slot["path"])):  # fmt: skip
+        return "malformed live slot"
+    try:
+        check_part(slot["name"])
+    except ValueError, FsRefused:
+        return "malformed live slot name"
+    tail = os.path.normcase(slot["path"]).casefold()
+    if not tail.endswith(os.path.normcase(f"\\{slot['folder']}\\{slot['name']}").casefold()):
+        return "live slot path differs from its folder and name"
+    if scope["kind"] == "document" and scope["row_file"] != f"{slot['folder']}/{slot['name']}":
+        return "row file differs from the live slot"
+    if scope["kind"] == "slot" and (scope["folder"], scope["name"]) != (
+            slot["folder"], slot["name"]):  # fmt: skip
+        return "slot scope differs from the live slot"
+    original, replacement = data.get("original"), data.get("replacement")
+    if not (_object_evidence(original) and _object_evidence(replacement)):
+        return "malformed object evidence"
+    if recorded_key(original["identity"]) == recorded_key(replacement["identity"]):
+        return "original and replacement identities are equal"
+    origin = replacement.get("origin")
+    if purpose == "t1":
+        if not (isinstance(origin, dict) and set(origin) == {"kind", "path"}
+                and origin["kind"] == "incoming" and _abs_str(origin["path"])):  # fmt: skip
+            return "malformed incoming origin"
+    else:
+        snap = origin.get("snapshot") if isinstance(origin, dict) else None
+        if not (isinstance(origin, dict) and origin.get("kind") == "staging"
+                and origin.get("attempt") == data["op"] and _abs_str(origin.get("dir"))
+                and valid_identity(origin.get("dir_identity")) and _abs_str(origin.get("path"))
+                and isinstance(snap, dict) and _abs_str(snap.get("path"))
+                and valid_identity(snap.get("identity"))):  # fmt: skip
+            return "malformed staging origin"
+        if data.get("source_fingerprint") != original["sha256"]:
+            return "source fingerprint differs from the original"
+    archive = data.get("archive")
+    if not (isinstance(archive, dict) and set(archive) == {"parts", "stamp", "path", "name"}
+            and _strs(archive["parts"])):  # fmt: skip
+        return "malformed archive"
+    expected_parts = [slot["folder"]] if purpose == "t1" else ["books"]
+    if archive["parts"] != expected_parts:
+        return "archive parts differ from the purpose"
+    if purpose == "ocr" and not isinstance(archive["stamp"], int):
+        return "OCR archive names need their stamp"
+    items = data.get("items")
+    if not isinstance(items, list) or not items or not all(isinstance(it, dict) for it in items):
+        return "malformed items"
+    for key in ("generated", "effects", "history", "cleanup"):
+        if not isinstance(data.get(key), list):
+            return f"malformed {key}"
+    if not all(isinstance(g, dict) for g in data["generated"]):
+        return "malformed generated entry"
+    roles = [it.get("role") for it in items]
+    if roles.count("preserve") != 1 or roles[0] != "preserve" or roles.count("install") > 1:
+        return "role cardinality"
+    rollbacks = _items_of(data, "rollback")
+    if len(rollbacks) > MAX_ROLLBACKS or [it.get("ordinal") for it in rollbacks] != list(
+            range(1, len(rollbacks) + 1)):  # fmt: skip
+        return "rollback ordinals"
+    for it in items:
+        if it.get("role") not in ("preserve", "install", "rollback") or not isinstance(
+                it.get("ordinal"), int):  # fmt: skip
+            return "unknown item role"
+        if problem := check_place_slot(it):
+            return f"{it['role']} item: {problem}"
+    preserve = items[0]
+    allowed = archive_name_sequence(purpose, slot["name"], archive["stamp"])
+    if not _subsequence(_attempt_names(preserve), allowed):
+        return "preserve attempt outside the purpose's archive grammar"
+    if preserve["destination"]["parts"] != ["archive", *expected_parts]:
+        return "preserve destination differs from the archive parts"
+    for it in items[1:]:
+        if any(n != slot["name"] for n in _attempt_names(it)) or it["destination"][
+                "parts"] != [slot["folder"]]:  # fmt: skip
+            return f"{it['role']} attempt isn't the live slot"
+    for done in rollbacks[:-1]:
+        if done["state"] not in _ITEM_DONE:
+            return "an earlier rollback item isn't terminal"
+    if problem := _check_owned_guards(data):
+        return problem
+    if problem := _check_reconcile(data, purpose):
+        return problem
+    if problem := _check_cleanup(data, purpose):
+        return problem
+    return _check_replace_state(data, state)
+
+
+def _check_owned_guards(data: dict) -> str:
+    owners = {(it["role"], it["ordinal"]): it for it in data["items"]}
+    pattern = re.compile(rf"^\.myLibrary-guard-{data['op']}-([0-9]{{1,3}})$")
+    seen = set()
+    for entry in data.get("generated", []):
+        m = pattern.match(entry.get("name", ""))
+        owner = entry.get("owner")
+        if not m or not isinstance(owner, dict):
+            return "a generated entry without its owning item"
+        item = owners.get((owner.get("role"), owner.get("ordinal")))
+        number = int(m[1])
+        if item is None or number in seen:
+            return "a generated entry's owner or number"
+        seen.add(number)
+        history = item.get("compensation_history", [])
+        if not isinstance(history, list) or not all(isinstance(h, dict) for h in history):
+            return "malformed compensation history"
+        guards = list((item.get("destination") or {}).get("guards", [])) + list(
+            (item.get("compensation") or {}).get("guards", []))  # fmt: skip
+        for h in history:  # (an earlier, unattempted announcement the item still owns)
+            if h.get("attempts"):
+                return "a compensation with an attempt was superseded"
+            guards += list(h.get("guards", []))
+        if number not in guards:
+            return "a guard not listed by its owning item"
+    return ""
+
+
+def _check_reconcile(data: dict, purpose: str) -> str:
+    rec = data.get("reconcile")
+    if not isinstance(rec, dict) or set(rec) != {"catalog"}:
+        return "malformed reconcile"
+    cat = rec["catalog"]
+    if purpose != "t1":
+        return "" if cat is None else "reconciliation the purpose doesn't have"
+    if not (isinstance(cat, dict) and set(cat) == {"before", "after", "state"}
+            and isinstance(cat["before"], dict) and isinstance(cat["after"], dict)
+            and cat["after"] and set(cat["before"]) == set(cat["after"])
+            and cat["state"] in ("pending", "authorized", "verified")):  # fmt: skip
+        return "the T1 catalog patch is missing or malformed"
+    return ""
+
+
+def _check_cleanup(data: dict, purpose: str) -> str:
+    entries = data.get("cleanup")
+    if not isinstance(entries, list):
+        return "malformed cleanup"
+    if purpose == "t1":
+        return "" if entries == [] else "cleanup the purpose doesn't have"
+    kinds = [e.get("kind") if isinstance(e, dict) else None for e in entries]
+    if kinds != ["output", "snapshot", "dir"]:
+        return "cleanup entries"
+    origin = data["replacement"]["origin"]
+    paths = {"output": origin["path"], "snapshot": origin["snapshot"]["path"],
+             "dir": origin["dir"]}  # fmt: skip
+    for e in entries:
+        if not (set(e) == {"kind", "path", "identity", "state"} and same_path(
+                e["path"], paths[e["kind"]]) and valid_identity(e["identity"])
+                and e["state"] in CLEANUP_STATES):  # fmt: skip
+            return f"malformed {e.get('kind')} cleanup entry"
+    if not entries[0]["identity"] == data["replacement"]["identity"]:
+        return "the output entry isn't the replacement"
+    return ""
+
+
+def _phase_shape(data: dict, phase: str) -> str:
+    """The item shape a (non-UNRESOLVED) parent phase requires."""
+    items = data["items"]
+    preserve, installs = items[0], _items_of(data, "install")
+    rollbacks = _items_of(data, "rollback")
+    if phase == "INTENT":
+        return "" if len(items) == 1 and data["archive"]["path"] is None else "INTENT shape"
+    if preserve["state"] != "FORWARD_VERIFIED" or data["archive"]["path"] is None:
+        return f"{phase} needs a verified preserve and its archive path"
+    last = preserve["destination"]["attempts"][-1]
+    if not (same_path(data["archive"]["path"], last["path"])
+            and data["archive"]["name"] == last["name"]):  # fmt: skip
+        return "archive path differs from the preserve's last attempt"
+    if phase == "INSTALLING":
+        return "" if len(installs) == 1 and not rollbacks else "INSTALLING shape"
+    if phase == "INSTALLED":
+        ok = len(installs) == 1 and installs[0]["state"] == "FORWARD_VERIFIED" and not rollbacks
+        return "" if ok else "INSTALLED shape"
+    if phase == "ROLLING_BACK":
+        ok = rollbacks and all(i["state"] in _ITEM_DONE for i in installs)
+        return "" if ok else "ROLLING_BACK shape"
+    return f"unknown phase {phase}"
+
+
+def _check_replace_state(data: dict, state: str) -> str:
+    terminal = state in REPLACE_TERMINAL
+    # (an UNRESOLVED record keeps its phase's evidence: in the SETTLING phase, its outcome)
+    settling = state == "SETTLING" or (state == "UNRESOLVED" and data.get("phase") == "SETTLING")
+    if ("live" in data) != terminal or ("outcome" in data) != (terminal or settling):
+        return "live/outcome present in the wrong state"
+    if (state == "UNRESOLVED") != ("phase" in data) or ("phase" in data) != (
+            "unresolved" in data):  # fmt: skip
+        return "phase/unresolved present in the wrong state"
+    if state == "UNRESOLVED":
+        phase, un = data["phase"], data["unresolved"]
+        if not isinstance(phase, str) or phase in REPLACE_TERMINAL or phase == "UNRESOLVED" or (
+                phase not in REPLACE_STATES):  # fmt: skip
+            return "unknown unresolved phase"
+        if not (isinstance(un, dict) and set(un) == {"reason", "digest"}
+                and isinstance(un["reason"], str) and _is(un["digest"], _HEX64)):  # fmt: skip
+            return "malformed unresolved evidence"
+        return _check_outcome(data, "SETTLING") if phase == "SETTLING" else _phase_shape(
+            data, phase)  # fmt: skip
+    if state in ("SETTLING", *REPLACE_TERMINAL):
+        return _check_outcome(data, state)
+    return _phase_shape(data, state)
+
+
+def _check_outcome(data: dict, state: str) -> str:
+    outcome = data.get("outcome")
+    preserve, rollbacks = data["items"][0], _items_of(data, "rollback")
+    expected = {"COMMITTED": "commit", "ROLLED_BACK": "rollback", "REFUSED_UNMOVED": "unmoved"}
+    if state in expected and outcome != expected[state]:
+        return "terminal state differs from its outcome"
+    if outcome == "commit":
+        if _phase_shape(data, "INSTALLED"):
+            return "a commit needs a verified preserve and install"
+        cat = data["reconcile"]["catalog"]
+        if cat is not None and cat["state"] != "verified":
+            return "a commit needs its verified catalog patch"
+    elif outcome == "rollback":
+        if _phase_shape(data, "ROLLING_BACK") or rollbacks[-1]["state"] != "FORWARD_VERIFIED":
+            return "a rollback outcome needs its verified return"
+    elif outcome == "unmoved":
+        if len(data["items"]) != 1 or preserve["state"] not in _ITEM_DONE | {"INTENT"}:
+            return "an unmoved outcome needs an unmoved preserve"
+    else:
+        return "unknown outcome"
+    if state in REPLACE_TERMINAL:
+        for e in data["cleanup"]:
+            final = CLEANUP_FINAL if e["kind"] == "output" else CLEANUP_FINAL_AUX
+            if e["state"] not in final or (e["state"] == "installed") != (
+                    e["kind"] == "output" and outcome == "commit"):  # fmt: skip
+                return "a terminal record with unfinished cleanup"
+        live = data["live"]
+        who = data["replacement"] if outcome == "commit" else data["original"]
+        if not (isinstance(live, dict) and set(live) == {"path", "identity"}
+                and same_path(live["path"], data["live_slot"]["path"])
+                and live["identity"] == who["identity"]):  # fmt: skip
+            return "terminal live evidence"
+    elif any(e["state"] == "installed" for e in data["cleanup"][1:]):
+        return "installed cleanup state on a staging object"
+    return ""
+
+
+SETTLE_PROBLEM: list = [""]  # (why the last replacement_holds call said "not settled")
+
+
+def _not_settled(why: str):
+    SETTLE_PROBLEM[0] = why
+    return None
+
+
+def replacement_holds(
+    data: dict, catalog, root: HeldDir | None, *, held: dict | None = None, p12_live: bool = False
+):
+    """The one settlement predicate (Round 4 C3, addendum rev. 3 §7) for a terminal replacement
+    record or terminal candidate: returns the list of held objects (the caller closes them
+    with close_holds) when settled, else None. `held` maps "live"/"archive" to handles the
+    caller already holds (the forward path's session P5 handles), whose content was hashed
+    through them; anything else is opened here (P5, or P12 for the live object when
+    `p12_live`, so P14 can open its own handle while this one still excludes writers) and
+    hashed through its handle. `catalog` answers replacement_binding(data)."""
+    if catalog is None:
+        return _not_settled("no catalog evidence")
+    if problem := check_replacement(parse_record_name(_name_of(data)), data):
+        return _not_settled(f"structure: {problem}")
+    state, outcome = data["state"], data.get("outcome")
+    if state not in REPLACE_TERMINAL:
+        return _not_settled("not terminal")
+    slot_path = data["live_slot"]["path"]
+    wanted = []  # (key, path, evidence)
+    if outcome == "commit":
+        wanted = [("live", slot_path, data["replacement"]),
+                  ("archive", data["archive"]["path"], data["original"])]  # fmt: skip
+    else:
+        wanted = [("live", slot_path, data["original"])]
+        if data["purpose"] == "t1":
+            wanted.append(("incoming", data["replacement"]["origin"]["path"],
+                           data["replacement"]))  # fmt: skip
+    holds, opened = [], []
+    try:
+        for key, path, ev in wanted:
+            pre = (held or {}).get(key)
+            if pre is not None:
+                h, sha = pre
+                if not still_verified(h, path, ev["identity"]) or sha != ev["sha256"]:
+                    return _not_settled(f"{key}: the held object isn't verified at {path}")
+                holds.append(h)
+                continue
+            if key == "live" and p12_live:
+                h = _p12_hold(path, ev)
+            else:
+                h = hold_verified(path, "file", ev["identity"])
+                if h is not None and (h.identity.size != ev["size"] or h.sha256 != ev["sha256"]):
+                    h.close()
+                    h = None
+            if h is None:
+                return _not_settled(f"{key}: not held and verified at {path}")
+            opened.append(h)
+            holds.append(h)
+        if not _placement_settled(data, root):
+            return _not_settled("placement history")
+        if outcome != "commit" and data["purpose"] != "t1":
+            out = data["cleanup"][0]
+            if out["state"] not in ("removed_verified", "released_reoccupied",
+                                    "absent_after_authorization",
+                                    "reoccupied_after_authorization"):  # fmt: skip
+                return _not_settled("the staged copy isn't accounted for")
+        if not catalog.replacement_binding(data):
+            return _not_settled("catalog binding")
+        for key, path, ev in wanted:  # (checked again just before the answer)
+            h = holds[[w[0] for w in wanted].index(key)]
+            if isinstance(h, _P12Hold):
+                if not h.still(path, ev):
+                    return _not_settled(f"{key}: changed before the answer")
+            elif not still_verified(h, path, ev["identity"]):
+                return _not_settled(f"{key}: changed before the answer")
+        result, opened = holds, []
+        return result
+    except Exception as e:
+        return _not_settled(f"{type(e).__name__}: {e}")
+    finally:
+        close_holds(opened)
+
+
+def replacement_settled(data: dict, catalog, root: HeldDir | None = None, *,
+                        held: dict | None = None) -> bool:  # fmt: skip
+    holds = replacement_holds(data, catalog, root, held=held)
+    if holds is None:
+        return False
+    close_holds([h for h in holds if not any(h is p[0] for p in (held or {}).values())])
+    return True
+
+
+def close_holds(holds) -> None:
+    for h in holds or []:
+        try:
+            h.close()
+        except Exception:
+            pass
+
+
+def _name_of(data: dict) -> str:
+    doc = data.get("doc_id")
+    return f"place-{doc}-{data['op']}.json" if doc else f"place-{data['op']}.json"
+
+
+def _placement_settled(data: dict, root: HeldDir | None) -> bool:
+    """The terminal record's placement history (items, archive binding on the archive folder
+    through the held root when given; paths compared in their shown form)."""
+
+    def norm(path: str) -> str:
+        return os.path.normcase(shown(path)).casefold()
+
+    if root is not None:
+        archive = norm(join(root.final, "archive", *data["archive"]["parts"])) + "\\"
+        for it in data["items"][:1]:
+            if not all(norm(a["path"]).startswith(archive)
+                       for a in it["destination"]["attempts"]):  # fmt: skip
+                return False
+        slot = data["live_slot"]
+        if norm(slot["path"]) != norm(join(root.final, slot["folder"], slot["name"])):
+            return False
+    return not _check_outcome(data, data["state"])
+
+
+class _P12Hold:
+    """A P12 (stable_open) hold of the live PDF for admission's handoff: no writer can open the
+    file while it is held; its bytes were hashed through it."""
+
+    def __init__(self, handle, ident: Identity):
+        self.handle, self.identity = handle, ident
+
+    def still(self, path: str, ev: dict) -> bool:
+        try:
+            now = identity(self.handle)
+        except ps.NativeError:
+            return False
+        return (now.same(self.identity) and now.links == 1 and now.size == ev["size"]
+                and same_path(now.dos_path, path))  # fmt: skip
+
+    def close(self) -> None:
+        handle, self.handle = self.handle, None
+        _close(handle)
+
+
+def _p12_hold(path: str, ev: dict) -> _P12Hold | None:
+    try:
+        h = _open(path, ps.GENERIC_READ | ps.SYNCHRONIZE, ps.SHARE_READ | ps.SHARE_DELETE,
+                  ps.OPEN_EXISTING, ps.FLAG_OPEN_REPARSE_POINT)  # fmt: skip
+    except ps.NativeError:
+        return None
+    try:
+        ident = identity(h)
+        ok = (not ident.reparse and not ident.is_dir and ident.matches(ev["identity"])
+              and ident.links == 1 and ident.size == ev["size"]
+              and same_path(ident.dos_path, path))  # fmt: skip
+        if ok:
+            digest = hashlib.sha256(_api().read_all(h)).hexdigest()
+            ok = digest == ev["sha256"]
+        if not ok:
+            _close(h)
+            return None
+    except BaseException:
+        _close(h)
+        raise
+    return _P12Hold(h, ident)
+
+
 def validate_record(name: str, data: dict | None, status: str) -> str:
     """Empty if the record is valid and complete for its kind and state; otherwise why it can't
     be trusted (it then fails closed like damage)."""
@@ -1646,6 +2430,10 @@ def validate_record(name: str, data: dict | None, status: str) -> str:
         return "unknown name"
     if status != "ok":
         return status
+    if parsed.kind == "place" and is_replacement(data):
+        # (B46 Batch 2: recognised before the standalone placement checks; an unknown
+        # discriminator is damage and never reaches the standalone resolver)
+        return check_replacement(parsed, data)
     if parsed.kind == "rename":
         return "" if data.get("op") == "rename" and data.get("id") == parsed.doc_id else "malformed"
     if data.get("format") != FORMAT or data.get("kind") != parsed.kind:
@@ -1705,22 +2493,35 @@ def removal_settled(data: dict, catalog, root: HeldDir | None = None) -> bool:
             h.close()
 
 
-def _occupant_record(parsed: RecordName, data: dict, catalog, root=None) -> bool | None:
+def _occupant_record(parsed: RecordName, data: dict, catalog, root=None,
+                     holds: list | None = None) -> bool | None:  # fmt: skip
     """Whether a valid record of the document lets its PDF be served: True/False, or None when
     that depends on the live occupant (a terminal record naming the allowed identity)."""
     if parsed.kind == "remove":
         return removal_settled(data, catalog, root)
+    if is_replacement(data):
+        # B46 Batch 2 (R-1): settled only by the shared predicate; its P12 hold of the live
+        # object stays open (in `holds`) until P14 has opened and compared its own handle
+        got = replacement_holds(data, catalog, root, p12_live=holds is not None)
+        if got is None:
+            return False
+        if holds is None:
+            close_holds(got)
+        else:
+            holds.extend(got)
+        return None
     if _state_in(data.get("state"), TERMINAL) and (data.get("live") or {}).get("identity"):
         return None
     return False
 
 
 def check_operations(ops: Operations, gap: GapSession, doc_id: str | None, *,
-                     catalog=None) -> list[dict]:  # fmt: skip
+                     catalog=None, holds: list | None = None) -> list[dict]:  # fmt: skip
     """The scoped validator (inside LIVE_GAP). With a doc_id: P14's check for that document;
     with None: the backup's operations check (every document). Raises NotAdmitted. Returns
     the document's records whose verdict depends on the live occupant (P14 checks those after
-    its open)."""
+    its open). `holds` (P14) collects the settlement holds a replacement record keeps open
+    until the caller has opened and compared its own handle."""
     require_gap(gap, ops)
     names = ops.names()
     pending = []
@@ -1740,8 +2541,14 @@ def check_operations(ops: Operations, gap: GapSession, doc_id: str | None, *,
                 parsed.doc_id and not _occupant_record(parsed, data, catalog, ops.root)
             ):
                 raise NotAdmitted("unresolved", name)
+            # OD-8 (B46 Batch 2): a replacement record for an unregistered PDF vetoes the
+            # backup until it is settled (replacement-only; standalone unscoped records keep
+            # today's handling)
+            if is_replacement(data) and not parsed.doc_id and not replacement_settled(
+                    data, catalog, ops.root):  # fmt: skip
+                raise NotAdmitted("unresolved", name)
         elif parsed.doc_id == doc_id:
-            verdict = _occupant_record(parsed, data, catalog, ops.root)
+            verdict = _occupant_record(parsed, data, catalog, ops.root, holds)
             if verdict is False:
                 raise NotAdmitted("unresolved", name)
             if verdict is None:
@@ -1763,10 +2570,15 @@ def admitted_pdf_open(ops: Operations, doc_id: str, path: str, *, expect: Identi
     scoped validator, then stable_open inside the lock, then the occupant check. The lock is
     released after the open; the handle stays valid for reading."""
     stack = None
+    holds: list = []  # (a replacement's settlement holds: open until this handle is compared)
     with live_gap(ops) as gap:
-        pending = check_operations(ops, gap, doc_id, catalog=catalog)
-        stack = stable_open(path)
-        f = stack.__enter__()
+        try:
+            pending = check_operations(ops, gap, doc_id, catalog=catalog, holds=holds)
+            stack = stable_open(path)
+            f = stack.__enter__()
+        except BaseException:
+            close_holds(holds)
+            raise
         try:
             for data in pending:
                 if not f.identity.matches(data["live"]["identity"]):
@@ -1776,6 +2588,8 @@ def admitted_pdf_open(ops: Operations, doc_id: str, path: str, *, expect: Identi
         except BaseException:
             stack.__exit__(None, None, None)
             raise
+        finally:
+            close_holds(holds)  # (only now: the admitted handle is open and compared)
     try:
         yield f
     except BaseException as e:

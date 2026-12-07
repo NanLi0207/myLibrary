@@ -14,10 +14,12 @@ Imports fsguard (and through it safe_io and platform_services) only.
 
 from __future__ import annotations
 
+import itertools
 import os
+import re
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -124,6 +126,159 @@ class SourceBinding:
     source: object = None  # the exact OpenedSource this binding was issued for
     handle: object = None
     identity_key: tuple = ()
+    # B46 Batch 2 (open_staged): set only for a replacement's staged output; that authority,
+    # bound to one install, is the only use the binding allows
+    authority: StagedAuthority | None = None
+
+
+STAGED_OUTPUT = "output.pdf"  # the one approved child of a replacement attempt
+
+
+@dataclass(eq=False)
+class StagedAuthority:
+    r"""B46 Batch 2 (dormant; Implementation Review Round 2 H5): the one-use authority for one
+    replacement attempt's staged output, established by the creating attempt and consumed by
+    exactly one placement. It binds:
+    - the creating attempt: its still-held OwnedDir (identity and name = the operation id
+      `op`); one authority per attempt, ever (`attempt.authority`);
+    - the exact approved child <attempt>\output.pdf, its expected identity and SHA-256;
+    - the exact destination (folder parts below the library and leaf name);
+    - the issuing Session and the exact OpenedSource it issued (open_staged);
+    - the exact authoritative replacement record (its RecordCtl name and data object) and its
+      exact install item (the item object), bound once by the transaction (bind) after the
+      install item exists and before its placement.
+    Lifecycle: created -> issued (open_staged) -> bound (bind) -> consumed (the placement that
+    uses it, before any effect); `revoked` from any state but consumed: a refused issuance or
+    binding, close_source, transfer_source, the session's end. Nothing reissues it: a
+    consumed or revoked authority, or a second one for the same attempt, is refused. It is
+    never used for archive moves, compensation (bound to its record instead) or returns."""
+
+    attempt: object
+    op: str
+    expect_identity: dict
+    expect_sha256: str
+    dest_dir: str
+    dest_name: str
+    child: str = STAGED_OUTPUT
+    state: str = "created"
+    session: Session | None = None
+    source: object = None
+    dest_parts: list | None = None
+    record_name: str | None = None
+    record_data: dict | None = None
+    item: dict | None = None
+
+    @classmethod
+    def establish(cls, attempt: fg.OwnedDir, *, op: str, expect_identity: dict,
+                  expect_sha256: str, dest_dir, dest_name: str) -> StagedAuthority:  # fmt: skip
+        if not isinstance(attempt, fg.OwnedDir):
+            raise fg.FsRefused("changed", "the staging folder isn't owned")
+        if not re.fullmatch(r"[0-9a-f]{32}", op or "") or attempt.name != op:
+            raise fg.FsRefused("changed", "the staging folder isn't this operation's attempt")
+        with attempt.lock:
+            if attempt.handle is None:
+                raise fg.FsRefused("changed", "the staging folder isn't owned any more")
+            if not attempt.created:  # (a reopened hold never issues: Round 3 High 2)
+                why = "only the attempt that created the folder authorizes"
+                raise fg.FsRefused("changed", why)
+            if attempt.authority is not None:
+                why = "this attempt's staged copy was already authorized"
+                raise fg.FsRefused("changed", why)
+            auth = cls(attempt, op, dict(expect_identity), expect_sha256, str(dest_dir),
+                       fg.check_part(dest_name))  # fmt: skip
+            attempt.authority = auth
+        return auth
+
+    def revoke(self) -> None:
+        with self.attempt.lock:  # (never after consumption; never racing it: Round 4)
+            if self.state != "consumed":
+                self.state = "revoked"
+
+    def bind(self, rec: fg.RecordCtl, item: dict) -> None:
+        """The transaction binds its authoritative record and install item, once. Anything
+        that doesn't match the issued source, the attempt and the destination revokes it. The
+        check and the change are one transition under the ownership's lock (Round 4)."""
+        with self.attempt.lock:
+            self._bind(rec, item)
+
+    def _bind(self, rec: fg.RecordCtl, item: dict) -> None:
+        try:
+            if (self.state != "issued" or self.session is None or not self.session.open
+                    or not self.ownership_holds()):  # fmt: skip
+                raise fg.FsRefused("changed", "the staged copy's authority isn't active")
+            d = rec.data
+            origin = d["replacement"]["origin"]
+            folder = d["live_slot"]["folder"].split("/")
+            if not (
+                rec.ops.key == self.session.ops.key
+                and d.get("transaction") == "replace" and d.get("op") == self.op
+                and rec.name in (f"place-{self.op}.json", f"place-{d.get('doc_id')}-{self.op}.json")
+                and any(i is item for i in d["items"]) and item.get("role") == "install"
+                and set(item) <= {"role", "ordinal"}
+                and d["replacement"]["identity"] == self.source.identity.as_record()
+                and self.source.identity.matches(self.expect_identity)
+                and d["replacement"]["sha256"] == self.expect_sha256
+                and origin["attempt"] == self.op
+                and origin["dir_identity"] == self.attempt.identity.as_record()
+                and fg.same_path(origin["path"], fg.join(self.attempt.final, self.child))
+                and folder == self.dest_parts and d["live_slot"]["name"] == self.dest_name
+            ):  # fmt: skip
+                raise fg.FsRefused("changed", "the record doesn't match the staged copy")
+        except fg.FsRefused:
+            self.revoke()
+            raise
+        except (KeyError, TypeError, AttributeError) as e:
+            self.revoke()
+            detail = f"the record doesn't match the staged copy ({e})"
+            raise fg.FsRefused("changed", detail) from None
+        self.record_name, self.record_data, self.item = rec.name, rec.data, item
+        self.state = "bound"
+
+    def admit_and_pin(self, sess: Session, src, rec: fg.RecordCtl | None, parts,
+                      names: list) -> bool:  # fmt: skip
+        """Review Round 4: admission, the ownership pin and consumption as one transition
+        under the ownership's lock, which close() and take() also take. Exactly two outcomes:
+        a release that got the lock first has revoked this authority, so admission fails
+        before any publication or effect (and a revoked authority is never consumed); or the
+        hold is verified, pinned and the authority consumed, after which close() and take()
+        refuse until the placement unpins it (in its `finally`). The lock is released before
+        the placement goes on: the pin, not the lock, keeps the ownership through the effect."""
+        attempt = self.attempt
+        with attempt.lock:
+            if not self.admits(sess, src, rec, parts, names):
+                return False
+            attempt.pinned = True
+            self.state = "consumed"
+            return True
+
+    def admits(self, sess: Session, src, rec: fg.RecordCtl | None, parts, names: list) -> bool:
+        """At the consumption boundary: the exact binding, and the ownership it depends on
+        still continuously held (Review Round 3 High 2). Called with the ownership's lock
+        held (admit_and_pin)."""
+        return (
+            self.state == "bound" and self.session is sess and sess.open and self.source is src
+            and rec is not None and rec.name == self.record_name
+            and rec.data is self.record_data and rec.slot is self.item
+            and list(parts) == self.dest_parts and names == [self.dest_name]
+            and self.ownership_holds()
+        )  # fmt: skip
+
+    def ownership_holds(self) -> bool:
+        """The attempt's original ownership handle is still held (never closed or transferred:
+        either would have revoked this authority) and is still the attempt folder, and the
+        issued source is still its one approved child: the expected identity, at that final
+        path, with one link, read through the source's own continuously held handle (P5:
+        no writer since its content was hashed through it)."""
+        attempt, src = self.attempt, self.source
+        if attempt.handle is None or attempt.authority is not self or src is None:
+            return False
+        try:
+            now = fg.identity(attempt.handle)
+        except ps.NativeError:
+            return False
+        if not now.same(attempt.identity) or not fg.same_path(now.dos_path, attempt.final):
+            return False
+        return fg.still_verified(src, fg.join(attempt.final, self.child), self.expect_identity)
 
 
 class Session:
@@ -145,6 +300,85 @@ class Session:
     @property
     def root(self) -> fg.HeldDir:
         return self.ops.root
+
+    def open_staged(self, auth: StagedAuthority) -> fg.OpenedSource:
+        r"""B46 Batch 2, the narrow staged-source extension (dormant; the replacement transaction
+        only; owner-approved, Implementation Review Rounds 1 and 2 H5). Issues, once, a P5
+        source for the one approved staged output of one replacement attempt, under its
+        StagedAuthority (created, never issued before):
+        - the attempt: the authority's still-held, DELETE-capable ownership handle of
+          .cache\replacement-staging\<op> of this library (identity and final path re-read
+          through it), named by the active operation id;
+        - the object: exactly <attempt>\output.pdf, a plain file opened no-follow, whose final
+          path, recorded identity, single link and SHA-256 (read through the new handle) are
+          the expected ones, all checked before any binding exists;
+        - the destination: its folder is resolved here, inside this library;
+        - the use: only the one placement the bound authority admits (_place_locked).
+        Any refusal closes the new handle at once (nothing leaks) and revokes the authority."""
+        if not isinstance(auth, StagedAuthority):
+            raise fg.FsRefused("changed", "not a staged copy's authority")
+        with auth.attempt.lock:
+            if auth.state != "created":
+                raise fg.FsRefused("changed", "the staged copy's authority was already used")
+            auth.state = "issuing"
+        try:
+            src = self._open_staged(auth)
+        except BaseException:
+            auth.revoke()
+            raise
+        with auth.attempt.lock:  # (Round 4: a release while issuing has revoked it)
+            if (auth.state == "issuing" and auth.attempt.handle is not None
+                    and auth.attempt.authority is auth):  # fmt: skip
+                auth.session, auth.source, auth.state = self, src, "issued"
+                return src
+        close_source(src)
+        auth.revoke()
+        raise fg.FsRefused("changed", "the staging folder was released while its copy was issued")
+
+    def _open_staged(self, auth: StagedAuthority) -> fg.OpenedSource:
+        owned, op, name = auth.attempt, auth.op, auth.child
+        expect_identity, expect_sha256 = auth.expect_identity, auth.expect_sha256
+        auth.dest_parts = self._parts(auth.dest_dir)
+        if not auth.dest_parts:
+            raise fg.FsRefused("unsafe-destination", "the destination is the library itself")
+        with owned.lock:  # (read through the handle only while it can't be released)
+            if owned.handle is None or owned.authority is not auth or owned.name != op:
+                raise fg.FsRefused("changed", "the staging folder isn't owned any more")
+            try:
+                now = fg.identity(owned.handle)
+            except ps.NativeError as e:
+                raise fg.FsRefused("identity-unverifiable", str(e)) from None
+        if not now.same(owned.identity) or not fg.same_path(now.dos_path, owned.final):
+            raise fg.FsRefused("changed", "the staging folder changed")
+        path = fg.join(owned.final, fg.check_part(name))
+        parts = self._parts(path)
+        if (
+            len(parts) != 4
+            or [p.casefold() for p in parts[:2]]
+            != [
+                ".cache",
+                "replacement-staging",
+            ]
+            or parts[2] != op
+        ):
+            raise fg.FsRefused("unsafe-destination", f"{fg.shown(path)} isn't a staged file")
+        src = fg.open_source(path, "file")
+        try:
+            ident = src.identity
+            if not fg.same_path(ident.dos_path, path):
+                raise fg.FsRefused("changed", f"{fg.shown(path)} isn't where it was staged")
+            if not ident.matches(expect_identity) or ident.links != 1:
+                raise fg.FsRefused("changed", f"{fg.shown(path)} isn't the staged copy")
+            if src.sha256 != expect_sha256:
+                raise fg.FsRefused("changed", f"{fg.shown(path)} changed after it was staged")
+        except BaseException:
+            src.close()
+            raise
+        src.chain, src._issuer = None, self
+        self._issued[src.handle] = SourceBinding(self, src.identity.dos_path, list(parts[:-1]),
+                                                 src.name, src, src.handle, src.identity.key,
+                                                 authority=auth)  # fmt: skip
+        return src
 
     def open_source(self, path, kind: str | None = None) -> fg.OpenedSource:
         """P5 for an object inside the library, with the source policy (A1): the library root
@@ -244,11 +478,25 @@ def _binding(src: fg.OpenedSource, sess: Session) -> SourceBinding | None:
     return sess.binding_of(src)
 
 
-def close_source(src: fg.OpenedSource) -> None:
+def _forget(src: fg.OpenedSource) -> None:
     issuer = getattr(src, "_issuer", None)
     if issuer is not None and src.handle is not None:
         if (b := issuer._issued.get(src.handle)) is not None and b.source is src:
             del issuer._issued[src.handle]  # (a recycled handle value is never trusted)
+            if b.authority is not None:
+                b.authority.revoke()
+
+
+def transfer_source(src: fg.OpenedSource):
+    """Hand a source's handle to a consumer (cleanup_through_handle closes it): its binding,
+    and a staged authority, end first; the source object forgets the handle."""
+    _forget(src)
+    handle, src.handle = src.handle, None
+    return handle
+
+
+def close_source(src: fg.OpenedSource) -> None:
+    _forget(src)
     try:
         src.close()
     finally:
@@ -308,6 +556,9 @@ def placement_session(library=None) -> Iterator[Session]:
                     yield sess
                 finally:
                     sess.open = False  # (its bindings are stale from now on)
+                    for b in sess._issued.values():
+                        if b.authority is not None:
+                            b.authority.revoke()
                     sess._issued.clear()
         finally:
             fg.mark_archive_owner(False)
@@ -433,7 +684,7 @@ def _place_locked(sess: Session, src: fg.OpenedSource, parts: list[str], names, 
     outcome. mode "compensate" runs steps 1 and 4-9 for a return already announced by a
     durable COMPENSATION_INTENT; it never compensates again."""
     standalone = rec is None
-    plan = guard = None
+    plan = guard = pinned = None
     gap_cm = None
     effects = result.effects
     try:
@@ -471,6 +722,21 @@ def _place_locked(sess: Session, src: fg.OpenedSource, parts: list[str], names, 
                 )
             if not fg.same_path(now.dos_path, binding.location):
                 _refuse(result, "changed", "the object isn't at its expected place")
+            if binding.authority is not None:
+                # One placement only: the exact record, install item and destination its
+                # authority was bound to; consumed before any effect (Review Round 2 H5)
+                names = list(itertools.islice(names, 2))
+                auth = binding.authority
+                fg.hook("staged:before_admission", authority=auth)
+                # Admission, the ownership pin and consumption are one transition under the
+                # ownership's lock (Review Round 4); from here the pin keeps the attempt held
+                # through the placement's effect, and `finally` unpins it
+                if mode != "place" or not auth.admit_and_pin(sess, src, rec, parts, names):
+                    _refuse(result, "changed", "a staged copy is placed only by its own "
+                            "replacement's install: nothing was changed")  # fmt: skip
+                pinned = auth.attempt
+                fg.hook("staged:admitted", authority=auth)
+                names = iter(names)
         if rec is not None and rec.ops.key != sess.ops.key:
             _refuse(result, "record", "the operation record belongs to another library")
         for session in {id(g): g for g in (gap, getattr(rec, "gap", None)) if g}.values():
@@ -624,6 +890,9 @@ def _place_locked(sess: Session, src: fg.OpenedSource, parts: list[str], names, 
     except _Stop:
         pass
     finally:
+        if pinned is not None:
+            with pinned.lock:
+                pinned.pinned = False
         try:
             if guard is not None:
                 guard.release()
@@ -806,6 +1075,17 @@ class RecoveryCtx:
     ops: fg.Operations
     gap: fg.GapSession
     report: RecoveryReport
+    # B46 Batch 2 (Round 4 C3): what a resolver keeps through the pass's remnant
+    # reconciliation and retirement (its locks and held evidence), closed after the
+    # retirement loop, inside LIVE_GAP; and per-record finalizers replacing the generic
+    # retirement for that record. Standalone and T3 resolvers use neither.
+    stack: ExitStack = field(default_factory=ExitStack)
+    finalizers: dict = field(default_factory=dict)
+
+
+REPLACEMENT_KEPT = ("a replacement operation record (an OCR or bookmarks transaction) was "
+                    "found; this version doesn't carry those out yet, so it is kept as it is "
+                    "and nothing was changed")  # fmt: skip
 
 
 def recover(library=None, resolvers: dict | None = None) -> RecoveryReport:
@@ -830,9 +1110,11 @@ def recover(library=None, resolvers: dict | None = None) -> RecoveryReport:
         try:
             with placement_session(library) as sess, fg.live_gap(sess.ops) as gap:
                 ctx = RecoveryCtx(sess, sess.ops, gap, report)
-                # Listed again now: an active unscoped writer owned LIVE_GAP until it was done
-                current = [n for n in sess.ops.names() if fg.parse_record_name(n)]
-                _recovery_pass(ctx, current, held_docs, resolvers)
+                with ctx.stack:
+                    # Listed again now: an active unscoped writer owned LIVE_GAP until it was
+                    # done
+                    current = [n for n in sess.ops.names() if fg.parse_record_name(n)]
+                    _recovery_pass(ctx, current, held_docs, resolvers)
         finally:
             for lock in held_locks:
                 lock.release()
@@ -860,7 +1142,16 @@ def _recovery_pass(ctx: RecoveryCtx, names: list[str], held_docs: set, resolvers
             report.kept.append(name)
             report.messages.append(f"{name}: kept as it is ({problem}); not acted on")
             continue
-        resolver = resolvers.get(parsed.kind)
+        if fg.is_replacement(data):
+            # B46 Batch 2: a replacement transaction's record goes only to its own resolver
+            # (registered explicitly; none in production yet), never to the standalone one
+            resolver = resolvers.get("replace")
+            if resolver is None:
+                report.kept.append(name)
+                report.messages.append(f"{name}: {REPLACEMENT_KEPT}")
+                continue
+        else:
+            resolver = resolvers.get(parsed.kind)
         if resolver is None:
             report.kept.append(name)
             report.messages.append(f"{name}: kept (no recovery for {parsed.kind} here)")
@@ -895,6 +1186,10 @@ def _recovery_pass(ctx: RecoveryCtx, names: list[str], held_docs: set, resolvers
         evidence = {r: fg.remnant_evidence(ops, r) for r in remnants}
         if all(r in rmap.verdicts and fg._matches(rmap.verdicts[r], evidence[r])
                for r in remnants):  # fmt: skip
+            finalize = ctx.finalizers.get(name)
+            if finalize is not None:  # (its own revalidation, then retirement: Round 4 C3)
+                finalize(ctx)
+                continue
             try:
                 fg.retire_record(ops, name, ctx.gap)
                 report.retired.append(name)

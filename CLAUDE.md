@@ -127,7 +127,19 @@ library's folders).
   Standalone placements own `LIVE_GAP` (scoped ones also their `DocTxnLock`) from before
   INTENT through retirement accounting (owner decision, 2026-11-30; Codex Round 3);
   a `GapSession` comes only from `live_gap()`, and a source only from the session's own
-  `open_source()`.
+  `open_source()` (or `open_staged()` under a one-use `StagedAuthority`: one replacement
+  attempt's approved output, issued only by the hold that created the attempt folder and
+  valid only while that hold is kept, consumed by that record's install to its destination;
+  admission, pin and consumption are one transition under `OwnedDir.lock`, a leaf lock).
+  Phase 1 batch 2 (implemented locally, awaiting Codex review; not committed): the T1/T2
+  replacement transaction `scripts/pdf_replacement.py` (+ `pdf_correspondence.py`) is
+  **dormant until Batch 3**: no production caller (static test), its recovery resolver
+  registered only by tests; production start-up keeps replacement records (`place-` with
+  `transaction: "replace"`) as they are and reports them, never routing them to the
+  standalone resolver. The legacy OCR/bookmarks replacement paths and their risks stay until
+  activation. `fsguard.binding_lock` (cross-process, leaf after `LIVE_GAP`) is used only by the
+  dormant code: no production catalog exclusion until gate A11. Evidence and the normative
+  Round 4 corrections: `.cache/m7.1-evidence/b46-phase1/batch2/`.
 
 **The user's standing rules for development (2026-11-06):**
 - Never modify, delete, migrate or overwrite files in the user's real library (outside the

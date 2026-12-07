@@ -135,6 +135,21 @@ def write_bookmarks(pdf: Path, marks: list[Mark]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def bookmarked_bytes(data: bytes, marks: list[Mark]) -> bytes:
+    """B46 Batch 2 (dormant until Batch 3; no production caller): write_bookmarks's actual
+    construction (the same writer calls, in order) from bytes held in memory, for the
+    replacement transaction's staging."""
+    writer = PdfWriter(clone_from=io.BytesIO(data))
+    for mark in marks:
+        parent = writer.add_outline_item(mark.title, mark.page)
+        for child in mark.children:
+            writer.add_outline_item(child.title, child.page, parent=parent)
+    writer.page_mode = "/UseOutlines"  # open with the bookmarks panel showing
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
 def describe(marks: list[Mark]) -> str:
     chapters = [m for m in marks if m.title != "Contents"]
     sections = sum(len(m.children) for m in marks)
@@ -176,7 +191,10 @@ def main() -> None:
         except PdfChanged as e:
             print(f"  ! {e}; run this again to add the bookmarks to it")
             continue
-        add_book.forget_chapter_pages(pdf.stem)  # Read now uses the bookmarks
+        # Read now uses the bookmarks (B51: the cache is keyed by the document's id, found by
+        # the catalog's file binding; an unregistered PDF has no entry)
+        if (doc_id := add_book.document_of_pdf(pdf)) is not None:
+            add_book.forget_chapter_pages(doc_id)
         print("  -> bookmarks added")
     if not args.dry_run:
         library_page.build()

@@ -207,6 +207,32 @@ def remove_verified(path: Path, doc_id: str, matches) -> str:
         return "removed"
 
 
+def patch_verified(path: Path, doc_id: str, file: str, before: dict, after: dict) -> str:
+    """B46 Batch 2 (dormant: the T1 replacement's catalog reconciliation; no production
+    caller): read, validate, compare and write as one step under the catalog's lock, from the
+    active file only, as remove_verified. The row must exist with this id and `file`.
+    "applied" (it held exactly `before`, now `after`), "already" (it already holds `after`:
+    nothing written), "changed" (neither, or the row or its file differ: nothing written).
+    Raises CatalogUnverified or OSError with nothing written. The caller holds the
+    catalog-binding lock, so no cooperating writer interleaves; the result is re-read by
+    the caller."""
+    with safe_io.lock_for(path), safe_io.critical():
+        _header, rows = verified_rows(path)
+        found = [r for r in rows if r["id"] == doc_id]
+        if not found or found[0].get("file") != file:
+            return "changed"
+        row = found[0]
+        if any(field not in row for field in after):
+            return "changed"
+        if all(row[k] == v for k, v in after.items()):
+            return "already"
+        if not all(row[k] == v for k, v in before.items()):
+            return "changed"
+        row.update(after)
+        _write(path, {r["id"]: r for r in rows})
+        return "applied"
+
+
 def problems(rows: list[dict[str, str]]) -> list[str]:
     """What's wrong with a catalog's ids and names (empty if nothing)."""
     found, ids, names = [], {}, {}

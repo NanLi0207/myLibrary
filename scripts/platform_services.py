@@ -671,8 +671,93 @@ class _WinApi:
         if not self._kernel().UnlockFileEx(handle, 0, 1, 0, ov):
             raise NativeError("UnlockFileEx", self._error())
 
+    # exclusive folder creation relative to a held parent (B46 Batch 2, C4; N3-verified)
+    def nt_create_dir(self, parent_handle, name: str, access: int) -> tuple[int, object, int]:
+        """NtCreateFile(RootDirectory=parent_handle, ObjectName=name, FILE_CREATE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, share
+        READ | WRITE): (NTSTATUS, handle or None, IO_STATUS_BLOCK.Information)."""
+        import ctypes
+        from ctypes import wintypes
+
+        if sys.platform != "win32":
+            raise NativeError("NtCreateFile", 0)
+
+        class _UnicodeString(ctypes.Structure):
+            _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                        ("Buffer", ctypes.c_wchar_p)]  # fmt: skip
+
+        class _ObjectAttributes(ctypes.Structure):
+            _fields_ = [("Length", ctypes.c_ulong), ("RootDirectory", wintypes.HANDLE),
+                        ("ObjectName", ctypes.POINTER(_UnicodeString)),
+                        ("Attributes", ctypes.c_ulong), ("SecurityDescriptor", ctypes.c_void_p),
+                        ("SecurityQualityOfService", ctypes.c_void_p)]  # fmt: skip
+
+        class _IoStatusBlock(ctypes.Structure):
+            _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+        nt = ctypes.WinDLL("ntdll")
+        nt.NtCreateFile.restype = ctypes.c_long
+        nt.NtCreateFile.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.POINTER(_ObjectAttributes),
+            ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+        ]  # fmt: skip
+        us = _UnicodeString(len(name) * 2, len(name) * 2, name)
+        oa = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent_handle,
+                               ctypes.pointer(us), _OBJ_CASE_INSENSITIVE, None, None)  # fmt: skip
+        iosb, handle = _IoStatusBlock(), wintypes.HANDLE()
+        status = nt.NtCreateFile(
+            ctypes.byref(handle), access, ctypes.byref(oa), ctypes.byref(iosb), None,
+            _FILE_ATTRIBUTE_NORMAL, SHARE_READ | SHARE_WRITE, _FILE_CREATE,
+            _FILE_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT | _FILE_OPEN_REPARSE_POINT_OPT,
+            None, 0,
+        )  # fmt: skip
+        status &= 0xFFFFFFFF
+        return status, (handle.value if status == 0 else None), iosb.Information
+
 
 WIN = _WinApi()
+
+_OBJ_CASE_INSENSITIVE = 0x40
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_FILE_CREATE = 2
+_FILE_DIRECTORY_FILE = 0x1
+_FILE_SYNCHRONOUS_IO_NONALERT = 0x20
+_FILE_OPEN_REPARSE_POINT_OPT = 0x00200000
+FILE_CREATED = 2
+STATUS_OBJECT_NAME_COLLISION = 0xC0000035
+
+
+class DirCreateRefused(OSError):
+    """create_dir_handle didn't create a new folder: `status` is the NTSTATUS (0xC0000035: the
+    name exists, whatever it is; it is never opened or adopted)."""
+
+    def __init__(self, status: int, detail: str = ""):
+        self.status = status
+        super().__init__(f"NtCreateFile(FILE_CREATE) refused: status {status:#010x} {detail}")
+
+
+def create_dir_handle(parent_handle, name: str, *, delete_access: bool):
+    """Create exactly one new folder `name` (one component, checked by the caller) inside the
+    folder held by `parent_handle`, and return the handle that created it (B46 Batch 2, C4.1):
+    FILE_CREATE (an existing name of any kind fails: never opened, never adopted); the handle
+    shares READ | WRITE only, so nobody can rename or delete the folder while it is held; with
+    `delete_access` it can delete the folder (once empty) through itself. N3 verified this flag
+    combination natively (a dangling junction at the name fails; without
+    FILE_OPEN_REPARSE_POINT, NtCreateFile followed it and created its target). The caller
+    verifies the returned handle (identity, plain, expected child) before relying on it."""
+    if not name or any(c in name for c in '\\/:*?"<>|\0') or name in (".", ".."):
+        raise ValueError(f"not one plain name: {name!r}")
+    access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    if delete_access:
+        access |= DELETE
+    status, handle, information = WIN.nt_create_dir(parent_handle, name, access)
+    if status != 0:
+        raise DirCreateRefused(status)
+    if information != FILE_CREATED:  # (FILE_CREATE answers nothing else; never trusted)
+        WIN.close_handle(handle)
+        raise DirCreateRefused(0, f"information {information}, not FILE_CREATED")
+    return handle
 
 
 class VolumeRefused(OSError):

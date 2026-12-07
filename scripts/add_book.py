@@ -273,6 +273,18 @@ def refresh_chapters(pdf: Path, dry_run: bool) -> None:
         forget_chapter_pages(row["id"])  # chapters changed: the server looks their pages up again
 
 
+def document_of_pdf(pdf: Path) -> str | None:
+    """The id of the document whose catalog `file` is this PDF (B51, B52), or None for a PDF
+    the catalog doesn't name (an unregistered scan) or one outside the library. Found by the
+    file binding, never by the file's name: the id is a UUID, not the slug."""
+    try:
+        rel = Path(os.path.abspath(pdf)).relative_to(Path(os.path.abspath(LIBRARY))).as_posix()
+    except ValueError:
+        return None
+    row = catalog.by_file(catalog.load(CATALOG), rel)
+    return row["id"] if row else None
+
+
 def forget_chapter_pages(doc_id: str) -> None:
     """Drop a document from library_server.py's cache of chapter start pages."""
     if PAGE_CACHE.exists():
@@ -1598,7 +1610,7 @@ def check_remaining_scans(args: argparse.Namespace) -> None:
             print(f"  ! {e}; run OCR again to add the text layer to it")
             continue
         print(f"  -> text layer added; the original scan is in {keep.relative_to(BOOKS.parent)}")
-        if pdf.stem in catalog.load(CATALOG):
+        if document_of_pdf(pdf) is not None:  # a registered document (B52: by its file)
             refresh_chapters(pdf, dry_run=False)  # chapters and pages from the new text
 
 

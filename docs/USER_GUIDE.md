@@ -612,6 +612,14 @@ refused, it stays where it was, with a message) and to a chapter refresh's old t
 interrupted removal is finished or reported at the next start; until then that document takes
 no new notes.
 
+启动时如果报告“发现一个替换操作记录（OCR 或书签事务）……原样保留，什么都没有改动”：这个版本还不执行这类记录（它们来自较新或未完成的 myLibrary），所以保留它们，不移动任何文件。不要删除 `.myLibrary/operations/` 中的记录，也不要覆盖 PDF；保留整个书库文件夹的副本，并报告这条消息。OCR 和书签目前仍按原来的方式替换 PDF。
+If the start reports "a replacement operation record (an OCR or bookmarks transaction) was
+found; this version doesn't carry those out yet, so it is kept as it is and nothing was
+changed": this version doesn't act on such records (they come from a newer or unfinished
+myLibrary), so it keeps them and moves no file. Don't delete records in `.myLibrary/operations/`
+or overwrite PDFs; keep a copy of the whole library folder and report the message. OCR and
+bookmarks still replace PDFs the way they did before.
+
 如果文档信息有误（作者、年份、标题），用 [4.4](#44-从终端添加--adding-from-the-terminal) 中的 `--author/--year/--title` 重新运行；书库页面上还没有修改信息的界面。
 If a document's details are wrong (author, year, title), rerun with `--author/--year/--title`
 as in [4.4](#44-从终端添加--adding-from-the-terminal); there's no page for editing details yet.

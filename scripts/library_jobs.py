@@ -678,7 +678,8 @@ def _ocr(job: dict, pdf: Path) -> None:
 
     try:
         ocr_pdf.make_searchable(pdf, progress)
-        add_book.forget_chapter_pages(pdf.stem)  # chapter pages are found again from the text
+        # chapter pages are found again from the text (B51: the cache is keyed by the id)
+        add_book.forget_chapter_pages(job["doc_id"])
         add_book.refresh_chapters(pdf, dry_run=False)
         book_search.update()
         library_page.build()
